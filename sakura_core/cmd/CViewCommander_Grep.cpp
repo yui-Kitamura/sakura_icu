@@ -24,6 +24,32 @@
 #include "plugin/CJackManager.h"
 #include "CSelectLang.h"
 
+namespace {
+
+/*!
+	同じウィンドウに Grep・Grep置換の結果を出す前に、空の文書なら文書タイプを Grep の結果用(grepout)にして固定する
+
+	@retval false grepout の文書タイプの設定を取れなかった(Grep を実行しない)
+	@date 2011.01.23 Grepタイプ別適用
+*/
+bool LockGrepOutputDocumentType( CEditDoc& cDoc )
+{
+	if( cDoc.m_cDocEditor.IsModified() || cDoc.m_cDocLineMgr.GetLineCount() != 0 ){
+		return true;
+	}
+	const CTypeConfig cTypeGrep = CDocTypeManager().GetDocumentTypeOfExt( L"grepout" );
+	const STypeConfigMini* pConfig = nullptr;
+	if( !CDocTypeManager().GetTypeConfigMini( cTypeGrep, &pConfig ) ){
+		return false;
+	}
+	cDoc.m_cDocType.SetDocumentTypeIdx( pConfig->m_id );
+	cDoc.m_cDocType.LockDocumentType();
+	cDoc.OnChangeType();
+	return true;
+}
+
+} // namespace
+
 /*! GREPダイアログの表示
 
 	@date 2005.01.10 genta CEditView_Commandより移動
@@ -36,20 +62,24 @@ void CViewCommander::Command_GREP_DIALOG( void )
 	bool bGetHistory = GetEditWindow()->m_cDlgGrep.m_bSetText == false;
 
 	/* 現在カーソル位置単語または選択範囲より検索等のキーを取得 */
-	bool bSet = m_pCommanderView->GetCurrentTextForSearchDlg( cmemCurText, bGetHistory );	// 2006.08.23 ryoji ダイアログ専用関数に変更
-
-	if( bSet ){
+	if( const bool bSet = m_pCommanderView->GetCurrentTextForSearchDlg( cmemCurText, bGetHistory ); bSet ){	// 2006.08.23 ryoji ダイアログ専用関数に変更
 		GetEditWindow()->m_cDlgGrep.m_strText = cmemCurText.GetStringPtr();
 		GetEditWindow()->m_cDlgGrep.m_bSetText = true;
 	}
 
 	/* Grepダイアログの表示 */
-	int nRet = GetEditWindow()->m_cDlgGrep.DoModal( G_AppInstance(), m_pCommanderView->GetHwnd(), GetDocument()->m_cDocFile.GetFilePath() );
-//	MYTRACE( L"nRet=%d\n", nRet );
-	if( !nRet ){
+	if( const int nRet = GetEditWindow()->m_cDlgGrep.DoModal( G_AppInstance(), m_pCommanderView->GetHwnd(), GetDocument()->m_cDocFile.GetFilePath() ); !nRet ){
 		return;
 	}
-	HandleCommand(F_GREP, true, 0, 0, 0, 0);	//	GREPコマンドの発行
+	// 編集中のテキストから検索する Grep は、再生のときに同じテキストを指せないので、キーマクロに記録しない
+	EFunctionCode eGrep = F_GREP;
+	if( GetEditWindow()->m_cDlgGrep.m_bFromThisText &&
+		GetDllShareData().m_sFlags.m_bRecordingKeyMacro &&
+		GetDllShareData().m_sFlags.m_hwndRecordingKeyMacro == GetMainWindow() ){
+		InfoMessage( m_pCommanderView->GetHwnd(), LS(STR_GREP_THISTEXT_NOT_RECORDED) );
+		eGrep = static_cast<EFunctionCode>( F_GREP | FA_NONRECORD );
+	}
+	HandleCommand(eGrep, true, 0, 0, 0, 0);	//	GREPコマンドの発行
 }
 
 /*! GREP実行
@@ -70,16 +100,8 @@ void CViewCommander::Command_GREP( void )
 		  !CAppMode::getInstance()->IsDebugMode()
 		)
 	){
-		// 2011.01.23 Grepタイプ別適用
-		if( !GetDocument()->m_cDocEditor.IsModified() && GetDocument()->m_cDocLineMgr.GetLineCount() == 0 ){
-			CTypeConfig cTypeGrep = CDocTypeManager().GetDocumentTypeOfExt( L"grepout" );
-			const STypeConfigMini* pConfig = nullptr;
-			if( !CDocTypeManager().GetTypeConfigMini( cTypeGrep, &pConfig ) ){
-				return;
-			}
-			GetDocument()->m_cDocType.SetDocumentTypeIdx( pConfig->m_id );
-			GetDocument()->m_cDocType.LockDocumentType();
-			GetDocument()->OnChangeType();
+		if( !LockGrepOutputDocumentType( *GetDocument() ) ){
+			return;
 		}
 		
 		const GrepInfo gi = GetEditWindow()->m_cDlgGrep.MakeGrepInfo();
@@ -118,14 +140,15 @@ void CViewCommander::Command_GREP_REPLACE_DLG( void )
 		cDlgGrepRep.m_strText = cmemCurText.GetStringPtr();
 		cDlgGrepRep.m_bSetText = true;
 	}
-	if( 0 < GetDllShareData().m_sSearchKeywords.m_aReplaceKeys.size() ){
-		if( cDlgGrepRep.m_nReplaceKeySequence < GetDllShareData().m_Common.m_sSearch.m_nReplaceKeySequence ){
-			cDlgGrepRep.m_strText2 = GetDllShareData().m_sSearchKeywords.m_aReplaceKeys[0];
-		}
+
+	if (CRecentReplace replaceKeys{};
+		!replaceKeys.empty() &&
+		cDlgGrepRep.m_nReplaceKeySequence < GetDllShareData().m_Common.m_sSearch.m_nReplaceKeySequence)
+	{
+		cDlgGrepRep.m_strText2 = replaceKeys.GetItemText(0);
 	}
 
-	int nRet = cDlgGrepRep.DoModal( G_AppInstance(), m_pCommanderView->GetHwnd(), GetDocument()->m_cDocFile.GetFilePath(), (LPARAM)m_pCommanderView );
-	if( !nRet ){
+	if( const int nRet = cDlgGrepRep.DoModal( G_AppInstance(), m_pCommanderView->GetHwnd(), GetDocument()->m_cDocFile.GetFilePath(), (LPARAM)m_pCommanderView ); !nRet ){
 		return;
 	}
 	HandleCommand(F_GREP_REPLACE, TRUE, 0, 0, 0, 0);	//	GREPコマンドの発行
@@ -149,12 +172,19 @@ void CViewCommander::Command_GREP_REPLACE( void )
 		  !CAppMode::getInstance()->IsDebugMode()
 		)
 	){
+		// Grep と同じく、文書タイプを Grep の結果用にし、プラグインの DocumentOpen を呼ぶ
+		if( !LockGrepOutputDocumentType( *GetDocument() ) ){
+			return;
+		}
 		CEditApp::getInstance()->m_pcGrepAgent->DoGrep( m_pCommanderView, gi );
+
+		//プラグイン：DocumentOpenイベント実行
+		CJackManager::getInstance()->InvokePlugins( PP_DOCUMENT_OPEN, &GetEditWindow()->GetActiveView() );
 	}
 	else{
 		// 編集ウィンドウの上限チェック
 		if( GetDllShareData().m_sNodes.m_nEditArrNum >= MAX_EDITWINDOWS ){	//最大値修正	//@@@ 2003.05.31 MIK
-			OkMessage( m_pCommanderView->GetHwnd(), L"編集ウィンドウ数の上限は%dです。\nこれ以上は同時に開けません。", MAX_EDITWINDOWS );
+			OkMessage( m_pCommanderView->GetHwnd(), LS(STR_MAXWINDOW), MAX_EDITWINDOWS );
 			return;
 		}
 		/*======= Grepの実行 =============*/

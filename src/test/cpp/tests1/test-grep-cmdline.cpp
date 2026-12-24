@@ -9,15 +9,22 @@
 
 #include "grep/CGrepEnumKeys.h"
 #include "agent/CSearchAgent.h"
+#include "_main/CAppMode.h"
 #include "cmd/CViewCommander_inline.h"	// GetOpeBlk
+#include "func/Funccode.h"	// IsFuncEnable
 #include "types/CType.h"
 #include "charset/CCodeBase.h"
 #include "charset/CCodeFactory.h"
 #include "mem/CMemory.h"
 #include "mem/CNativeW.h"
 #include "basis/EditInfo.h"
+#include "doc/logic/CDocLineMgr.h"
 #include "config/system_constants.h"
+#include "util/os/MockKernel32.hpp"
+#include "util/os/MockOle32.hpp"
 #include "util/os/MockUser32.hpp"
+#include "extmodule/CBregexp.h"
+#include "TExtModule.hpp"	// 正規表現ライブラリを読み込めない CBregexp を作る
 
 #include <algorithm>
 #include <cstdint>
@@ -250,6 +257,45 @@ TEST_F(GrepCommandLineTest, Stdout)
 	EXPECT_THAT(Contains(GetDocumentText(), L"a.txt"), IsFalse());
 }
 
+/*!
+	U: 標準出力を、検索するフォルダーの中の *.txt に一致するファイルに受けても、そのファイルは検索しない
+
+	受けたファイルを検索すると、それまでに書いた見出し・結果の行(検索キーを含む)を見つけてしまう。
+*/
+TEST_F(GrepCommandLineTest, StdoutFileIsNotSearched)
+{
+	AddBasicFiles();
+	StdoutCapture capture(folder.Path() / L"result.txt");
+	ASSERT_THAT(capture.IsOpen(), IsTrue());
+	EXPECT_THAT(Grep(L"HIT", L"*.txt", L"XU"), Eq(3u));
+	const auto output = capture.Read();
+	EXPECT_THAT(output.find("a.txt"), Ne(std::string::npos));
+	EXPECT_THAT(output.find("result.txt"), Eq(std::string::npos));
+}
+
+//! U: Grep 置換でも、標準出力を受けるファイルは置換しない
+TEST_F(GrepCommandLineTest, StdoutFileIsNotReplaced)
+{
+	AddBasicFiles();
+	StdoutCapture capture(folder.Path() / L"result.txt");
+	ASSERT_THAT(capture.IsOpen(), IsTrue());
+	EXPECT_THAT(Grep(L"HIT", L"*.txt", L"XU", LR"(-GREPR="REP")"), Eq(3u));
+	const auto output = capture.Read();
+	EXPECT_THAT(output.find("result.txt"), Eq(std::string::npos));
+	EXPECT_THAT(folder.Exists(L"result.txt.skrnew"), IsFalse());
+}
+
+/*!
+	標準出力を受けるファイルと名前が同じでも、開けないファイル(列挙の後で消えたなど)は、標準出力を受けるファイルとしない
+
+	名前は大文字・小文字を区別せずに比べるので、開いて確かめるところまで進む。
+*/
+TEST_F(GrepCommandLineTest, StdoutFileCheckSkipsUnopenableFile)
+{
+	const grep::SGrepStdoutFile stdoutFile{ L"result.txt", 0, 0 };
+	EXPECT_THAT(grep::IsStdoutFile(folder.Path().native(), L"RESULT.TXT", stdoutFile), IsFalse());
+}
+
 //! 10 件ごとにまとめて出力する経路(同じファイルで 12 件)
 TEST_F(GrepCommandLineTest, ManyHits)
 {
@@ -303,6 +349,14 @@ TEST_F(GrepCommandLineTest, ExcludePatternsWithComma)
 	EXPECT_THAT(LineContaining(text, L"a,b.txt(").empty(), IsTrue());
 	EXPECT_THAT(LineContaining(text, LR"(obj,old\x.txt()").empty(), IsTrue());
 	EXPECT_THAT(LineContaining(text, LR"(\obj\x.txt()").empty(), IsFalse());
+}
+
+//! 除外フォルダーの末尾に \ が付いていても除外する
+TEST_F(GrepCommandLineTest, ExcludeFolderWithTrailingBackslash)
+{
+	AddBasicFiles();
+	EXPECT_THAT(Grep(L"HIT", LR"(#sub\;*.txt)", L"XS"), Eq(3u));
+	EXPECT_THAT(Contains(GetDocumentText(), L"d.txt"), IsFalse());
 }
 
 //! 複数のフォルダー(; 区切り)と、; を含むフォルダー名(引用符付き)
@@ -402,7 +456,7 @@ TEST_F(GrepCommandLineTest, InvalidFileKeys)
 	EXPECT_THAT(Grep(L"HIT", LR"(C:\x\*.txt)", L"X"), Eq(0u));
 }
 
-//! 開けないファイルはメッセージを結果に出して続ける
+//! 開けないファイルはメッセージを結果に出して続ける。メッセージには開けなかった理由(共有違反)を付ける
 TEST_F(GrepCommandLineTest, FileOpenError)
 {
 	AddBasicFiles();
@@ -411,7 +465,43 @@ TEST_F(GrepCommandLineTest, FileOpenError)
 	ASSERT_THAT(hLocked, Ne(INVALID_HANDLE_VALUE));
 	EXPECT_THAT(Grep(L"HIT", L"*.txt", L"XS"), Eq(1u));
 	::CloseHandle(hLocked);
-	EXPECT_THAT(Contains(GetDocumentText(), ResourcePrefix(STR_GREP_ERR_FILEOPEN)), IsTrue());
+	const auto prefix = ResourcePrefix(STR_GREP_ERR_FILEOPEN);
+	EXPECT_THAT(Contains(GetDocumentText(), prefix), IsTrue());
+	// 文言の「%s」から後ろ(ファイル名・理由・改行)が、共有違反で開けなかったときの行と同じ
+	const auto expected = grep::FormatFileOpenError(L"a.txt", ERROR_SHARING_VIOLATION).substr(prefix.length());
+	EXPECT_THAT(Contains(GetDocumentText(), L"\\" + expected), IsTrue());
+}
+
+/*!
+	「ファイルを開けなかった」行は、理由が取れたら、文言の末尾の改行の前に空白を挟んで Windows のメッセージを付ける
+
+	メッセージの文は OS の言語で決まるので、文そのものは比べない。
+	理由が取れないとき(0、メッセージの無いコード)は、理由を付けない(今までと同じ行)。
+*/
+TEST_F(GrepCommandLineTest, FileOpenErrorLine)
+{
+	const std::wstring path = LR"(C:\x\a.txt)";
+	std::wstring plain = LS(STR_GREP_ERR_FILEOPEN);
+	plain.replace(plain.find(L"%s"), 2, path);
+	ASSERT_THAT(plain, ::testing::EndsWith(L"\r\n"));
+	const std::wstring head = plain.substr(0, plain.length() - 2) + L" ";
+
+	EXPECT_THAT(grep::FormatFileOpenError(path.c_str(), 0), StrEq(plain));
+	EXPECT_THAT(grep::FormatFileOpenError(path.c_str(), 0x2000FFFFu), StrEq(plain));	// システムにメッセージの無いコード
+
+	for (const DWORD dwError : { DWORD(ERROR_FILE_NOT_FOUND), DWORD(ERROR_ACCESS_DENIED), DWORD(ERROR_SHARING_VIOLATION), DWORD(ERROR_TIMEOUT) }) {
+		SCOPED_TRACE(dwError);
+		const std::wstring line = grep::FormatFileOpenError(path.c_str(), dwError);
+		ASSERT_THAT(line, StartsWith(head));
+		ASSERT_THAT(line, ::testing::EndsWith(L"\r\n"));
+		// 理由は 1 行で、前後に空白や改行が残らない
+		const std::wstring reason = line.substr(head.length(), line.length() - head.length() - 2);
+		EXPECT_THAT(reason, ::testing::Not(IsEmpty()));
+		EXPECT_THAT(reason.find_first_of(L"\r\n"), Eq(std::wstring::npos));
+		EXPECT_THAT(reason, ::testing::Not(::testing::EndsWith(L" ")));
+	}
+	// 理由が違えば、付く文も違う
+	EXPECT_THAT(grep::FormatFileOpenError(path.c_str(), ERROR_FILE_NOT_FOUND), StrNe(grep::FormatFileOpenError(path.c_str(), ERROR_ACCESS_DENIED)));
 }
 
 //! X が無いと、カレントディレクトリが検索したフォルダーに移る
@@ -475,21 +565,23 @@ TEST_F(GrepCommandLineTest, ReplaceWithBackup)
 	EXPECT_THAT(folder.ReadFile(L"a.txt.skrold"), Eq("HIT x HIT\r\nnone\r\nHIT\r\n"));
 }
 
-//! 置換 + O: 既存の .skrold を消せないと、結果にメッセージを出す
+//! 置換 + O: 既存の .skrold を置き換えられないと、結果にメッセージを出し、元のファイルと .skrold は変わらない
 TEST_F(GrepCommandLineTest, ReplaceBackupDeleteError)
 {
 	AddBasicFiles();
 	folder.AddFile(L"a.txt.skrold", "old backup\r\n", FILE_ATTRIBUTE_READONLY);
 	Grep(L"HIT", L"a.txt", L"XO", LR"(-GREPR="REP")");
-	EXPECT_THAT(Contains(GetDocumentText(), LS(STR_GREP_REP_ERR_DELETE)), IsTrue());
+	EXPECT_THAT(Contains(GetDocumentText(), LS(STR_GREP_REP_ERR_REPLACE)), IsTrue());
+	EXPECT_THAT(folder.ReadFile(L"a.txt"), Eq("HIT x HIT\r\nnone\r\nHIT\r\n"));
+	EXPECT_THAT(folder.ReadFile(L"a.txt.skrold"), Eq("old backup\r\n"));
 }
 
-//! 置換: 読み取り専用のファイルは消せないので、結果にメッセージを出す
+//! 置換: 読み取り専用のファイルは置き換えられないので、結果にメッセージを出す
 TEST_F(GrepCommandLineTest, ReplaceReadOnlyFile)
 {
 	folder.AddFile(L"ro.txt", "HIT\r\n", FILE_ATTRIBUTE_READONLY);
 	Grep(L"HIT", L"ro.txt", L"X", LR"(-GREPR="REP")");
-	EXPECT_THAT(Contains(GetDocumentText(), LS(STR_GREP_REP_ERR_DELETE)), IsTrue());
+	EXPECT_THAT(Contains(GetDocumentText(), LS(STR_GREP_REP_ERR_REPLACE)), IsTrue());
 	EXPECT_THAT(folder.ReadFile(L"ro.txt"), Eq("HIT\r\n"));
 }
 
@@ -519,16 +611,23 @@ TEST_F(GrepCommandLineTest, ReplaceWithOutputOptions)
 TEST_F(GrepCommandLineTest, ReplaceWithClipboard)
 {
 	AddBasicFiles();
-	ASSERT_THAT(::OpenClipboard(pcEditWnd->GetHwnd()), IsTrue());
-	::EmptyClipboard();
-	constexpr std::wstring_view clip = L"CLIP";
-	HGLOBAL hGlobal = ::GlobalAlloc(GMEM_MOVEABLE, (clip.size() + 1) * sizeof(wchar_t));
-	auto p = static_cast<wchar_t*>(::GlobalLock(hGlobal));
-	std::copy_n(clip.data(), clip.size(), p);
-	p[clip.size()] = L'\0';
-	::GlobalUnlock(hGlobal);
-	::SetClipboardData(CF_UNICODETEXT, hGlobal);
-	::CloseClipboard();
+
+	Ole32::setInstance<MockOle32>();
+
+	const auto data = CDataObject::make_instance(L"CLIP");
+
+	auto pOle32 = (MockOle32*)Ole32::getInstance();
+	EXPECT_CALL(*pOle32, OleGetClipboard(_))
+		.WillOnce(Invoke([&data] (
+			LPDATAOBJECT* ppDataObject
+		)
+		{
+			*ppDataObject = data;
+
+			data->AddRef();
+
+			return S_OK;
+		}));
 
 	Grep(L"HIT", L"a.txt", L"XC", LR"(-GREPR="unused")");
 	EXPECT_THAT(folder.ReadFile(L"a.txt"), Eq("CLIP x CLIP\r\nnone\r\nCLIP\r\n"));
@@ -536,6 +635,8 @@ TEST_F(GrepCommandLineTest, ReplaceWithClipboard)
 	// 見出しの「置換後」の行は改行で終わり、次の行が「検索対象」になる
 	const auto header = std::format(L"{}{}\r\n{}", LS(STR_GREP_REPLACE_TO), LS(STR_GREP_PASTE_CLIPBOAD), LS(STR_GREP_SEARCH_TARGET));
 	EXPECT_THAT(Contains(GetDocumentText(), header), IsTrue()) << header;
+
+	Ole32::resetInstance();
 }
 
 /*!
@@ -548,9 +649,6 @@ TEST_F(GrepCommandLineTest, ReplaceWithClipboard)
 TEST_F(GrepCommandLineTest, ReplaceWithEmptyClipboardKeepsViewSearch)
 {
 	AddBasicFiles();
-	ASSERT_THAT(::OpenClipboard(pcEditWnd->GetHwnd()), IsTrue());
-	::EmptyClipboard();
-	::CloseClipboard();
 
 	// 出力先のビューの検索語・検索オプション・色分けの印・検索キーシーケンスを、Grep の条件と全部違う値にしておく
 	auto& view = pcEditWnd->GetActiveView();
@@ -561,6 +659,13 @@ TEST_F(GrepCommandLineTest, ReplaceWithEmptyClipboardKeepsViewSearch)
 	view.m_bCurSrchKeyMark = false;
 	view.m_nCurSearchKeySequence = viewSequence;
 	EXPECT_THAT(view.GetCommander().GetOpeBlk(), IsNull());	// 前提
+
+	Ole32::setInstance<MockOle32>();
+
+	auto pOle32 = (MockOle32*)Ole32::getInstance();
+	EXPECT_CALL(*pOle32, OleGetClipboard(_))
+		.Times(CClipboard::CLIPBOARD_RETRY_COUNT)
+		.WillRepeatedly(Return(CLIPBRD_E_CANT_OPEN));
 
 	std::wstring shown;
 	auto pUser32 = (MockUser32*)User32::getInstance();
@@ -583,6 +688,8 @@ TEST_F(GrepCommandLineTest, ReplaceWithEmptyClipboardKeepsViewSearch)
 
 	// 操作ブロックは残らない
 	EXPECT_THAT(view.GetCommander().GetOpeBlk(), IsNull());
+
+	Ole32::resetInstance();
 }
 
 // ---------------------------------------------------------------------------
@@ -634,6 +741,44 @@ TEST_F(GrepCommandLineTest, OnAfterSaveLeavesGrepMode)
 	EXPECT_THAT(pGrepAgent->m_bGrepMode, IsTrue());
 	pGrepAgent->OnAfterSave(SSaveInfo());
 	EXPECT_THAT(pGrepAgent->m_bGrepMode, IsFalse());
+}
+
+//! Grep の実行中は、編集と保存の機能が使えない。選択はできる(#2884)
+TEST_F(GrepCommandLineTest, EditAndSaveDisabledWhileRunning)
+{
+	auto pGrepAgent = CEditApp::getInstance()->m_pcGrepAgent;
+	const auto isEnabled = [](EFunctionCode nId) { return IsFuncEnable(pcEditDoc.get(), &GetDllShareData(), nId); };
+	const std::vector<EFunctionCode> forbidden{
+		F_WCHAR, F_IME_CHAR, F_INSTEXT_W, F_UNDO, F_REDO, F_DELETE, F_REPLACE_ALL,
+		F_INSFILE, F_INSBOXTEXT, F_CTRL_CODE, F_RECONVERT,
+		F_FILESAVE, F_FILESAVEAS_DIALOG, F_FILESAVEAS, F_FILESAVE_QUIET, F_FILESAVECLOSE,
+	};
+
+	pGrepAgent->m_bGrepRunning = true;
+	for (const auto nId : forbidden) {
+		EXPECT_THAT(isEnabled(nId), IsFalse()) << int(nId);
+	}
+	EXPECT_THAT(isEnabled(F_SELECTALL), IsTrue());
+	// Grep の実行中かどうかは文書の特性ではないので、文書の書き換え禁止の判定には入れない
+	EXPECT_THAT(pcEditDoc->IsModificationForbidden(F_WCHAR), IsFalse());
+	pGrepAgent->m_bGrepRunning = false;
+
+	EXPECT_THAT(isEnabled(F_WCHAR), IsTrue());
+	EXPECT_THAT(isEnabled(F_INSFILE), IsTrue());
+	EXPECT_THAT(isEnabled(F_FILESAVEAS_DIALOG), IsTrue());
+}
+
+//! Grep の実行中は、保存の処理を中断する(#2884)
+TEST_F(GrepCommandLineTest, OnCheckSaveInterruptsWhileRunning)
+{
+	auto pGrepAgent = CEditApp::getInstance()->m_pcGrepAgent;
+	auto pUser32 = (MockUser32*)User32::getInstance();
+	EXPECT_CALL(*pUser32, MessageBoxExW(_, _, _, _, _)).WillOnce(Return(IDOK));
+	SSaveInfo sSaveInfo;
+	pGrepAgent->m_bGrepRunning = true;
+	EXPECT_THAT(pGrepAgent->OnCheckSave(&sSaveInfo), Eq(CALLBACK_INTERRUPT));
+	pGrepAgent->m_bGrepRunning = false;
+	EXPECT_THAT(pGrepAgent->OnCheckSave(&sSaveInfo), Eq(CALLBACK_CONTINUE));
 }
 
 // ---------------------------------------------------------------------------
@@ -689,6 +834,40 @@ TEST_F(GrepCommandLineTest, CharsetAutoDetectUtf16WithoutBom)
 }
 
 /*!
+	自動判別: 検索キーが空のファイルの一覧も、検索と同じ長さで判別する
+
+	先頭の約 25KB が ASCII だけで、最後の行だけ SJIS のファイル。
+	先頭 16384 バイトだけで判別すると既定の文字コード(UTF-8)になり、32768 バイトなら SJIS になる。
+*/
+TEST_F(GrepCommandLineTest, CharsetAutoDetectFileListSameAsSearch)
+{
+	std::string text;
+	while (text.size() < 25000) {
+		text += std::string(99, 'a') + "\r\n";
+	}
+	folder.AddFile(L"sj.txt", text + Encode(L"日本語テスト\r\n", 932));
+
+	EXPECT_THAT(Grep(L"テスト", L"*.txt", L"XK"), Eq(1u));
+	EXPECT_THAT(Contains(LineContaining(GetDocumentText(), L"sj.txt("), CodeBracket(CODE_SJIS)), IsTrue());
+
+	ResetDocument();
+	Grep(L"", L"*.txt", L"XK");
+	EXPECT_THAT(Contains(LineContaining(GetDocumentText(), L"sj.txt"), CodeBracket(CODE_SJIS)), IsTrue());
+}
+
+//! 自動判別: 検索キーが空のファイルの一覧で、開けないファイルは判別エラーとして出し、1 件と数える
+TEST_F(GrepCommandLineTest, CharsetAutoDetectFileListLockedFile)
+{
+	AddBasicFiles();
+	const auto locked = folder.Path() / L"a.txt";
+	HANDLE hLocked = ::CreateFileW(locked.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	ASSERT_THAT(hLocked, Ne(INVALID_HANDLE_VALUE));
+	EXPECT_THAT(Grep(L"", L"a.txt", L"XK"), Eq(1u));
+	::CloseHandle(hLocked);
+	EXPECT_THAT(Contains(GetDocumentText(), L"\\a.txt  [(DetectError)]\r\n"), IsTrue());
+}
+
+/*!
 	自動判別: ASCII だけ・空・NUL を含むファイルでも止まらずに続けること
 */
 TEST_F(GrepCommandLineTest, CharsetAutoDetectEdgeFiles)
@@ -731,6 +910,16 @@ TEST_F(GrepCommandLineTest, CharsetCodePage)
 	EXPECT_THAT(Grep(L"テスト", L"*.txt", L"X", L"-GCODE=932"), Eq(3u));
 }
 
+//! 文字コードを UTF-16 のコードページで指定する(-GCODE=1200・1201)。UTF-16LE・BE として読む
+TEST_F(GrepCommandLineTest, CharsetUtf16CodePage)
+{
+	folder.AddFile(L"le.txt", EncodeUtf16(JapaneseLines(), false, false));
+	folder.AddFile(L"be.txt", EncodeUtf16(JapaneseLines(), true, false));
+	EXPECT_THAT(Grep(L"テスト", L"le.txt", L"X", L"-GCODE=1200"), Eq(3u));
+	ResetDocument();
+	EXPECT_THAT(Grep(L"テスト", L"be.txt", L"X", L"-GCODE=1201"), Eq(3u));
+}
+
 //! 自動判別で置換しても、文字コードと BOM が保たれること
 TEST_F(GrepCommandLineTest, ReplacePreservesEncoding)
 {
@@ -750,6 +939,48 @@ TEST_F(GrepCommandLineTest, ReplacePreservesEncoding)
 	EXPECT_THAT(folder.ReadFile(L"utf8bom.txt"), Eq(std::string(Utf8Bom) + Encode(replaced, CP_UTF8)));
 	EXPECT_THAT(folder.ReadFile(L"utf16le.txt"), Eq(EncodeUtf16(replaced, false, true)));
 	EXPECT_THAT(folder.ReadFile(L"utf16be.txt"), Eq(EncodeUtf16(replaced, true, true)));
+}
+
+/*!
+	UTF-32LE で、語・U+10FFFF より大きい値の行・語 の 3 行のバイト列
+
+	2 行目の U+110000 は UTF-16 にできない値で、4 バイトのバイナリ(U+DC00〜U+DCFF)として読む。
+
+	@param word 1 行目と 3 行目の文字列
+*/
+static std::string Utf32LeWithOutOfRangeLine(std::u32string_view word)
+{
+	std::u32string text(word);
+	text += U"\r\n";
+	text += char32_t{ 0x110000 };
+	text += U"\r\n";
+	text += word;
+	text += U"\r\n";
+	std::string bytes;
+	for (const char32_t ch : text) {
+		for (int shift = 0; shift < 32; shift += 8) {
+			bytes += char((ch >> shift) & 0xFF);
+		}
+	}
+	return bytes;
+}
+
+//! UTF-32LE の U+10FFFF より大きい値の行はバイナリとして読み、その後の行も検索する(読み込みのエラーにしない)
+TEST_F(GrepCommandLineTest, OutOfRangeUtf32LineIsReadAsBinary)
+{
+	folder.AddFile(L"u32.txt", Utf32LeWithOutOfRangeLine(U"HIT"));
+	EXPECT_THAT(Grep(L"HIT", L"u32.txt", L"X", std::format(L"-GCODE={}", int(CODE_UTF32LE))), Eq(2u));
+	EXPECT_THAT(Contains(GetDocumentText(), ResourcePrefix(STR_GREP_ERR_FILEREAD)), IsFalse());
+}
+
+//! 置換: UTF-32LE の U+10FFFF より大きい値の行は、元の 4 バイトのまま書き戻す
+TEST_F(GrepCommandLineTest, ReplaceKeepsOutOfRangeUtf32Bytes)
+{
+	folder.AddFile(L"u32.txt", Utf32LeWithOutOfRangeLine(U"HIT"));
+	Grep(L"HIT", L"u32.txt", L"X", std::format(LR"(-GCODE={} -GREPR="REP")", int(CODE_UTF32LE)));
+	EXPECT_THAT(folder.ReadFile(L"u32.txt"), Eq(Utf32LeWithOutOfRangeLine(U"REP")));
+	EXPECT_THAT(folder.Exists(L"u32.txt.skrnew"), IsFalse());
+	EXPECT_THAT(Contains(GetDocumentText(), ResourcePrefix(STR_GREP_ERR_FILEREAD)), IsFalse());
 }
 
 // ---------------------------------------------------------------------------
@@ -838,7 +1069,7 @@ TEST_F(GrepCommandLineTest, LargeFile)
 TEST_F(GrepCommandLineTest, InvalidHwndTarget)
 {
 	EXPECT_THAT(Grep(L"HIT", L":HWND:0", L"X"), Eq(0u));
-	EXPECT_THAT(Contains(GetDocumentText(), L"HWND handle error."), IsTrue());
+	EXPECT_THAT(Contains(GetDocumentText(), L"HWND handle error.\r\n"), IsTrue());	// ほかの見出しの行と同じく CRLF
 }
 
 /*!
@@ -861,6 +1092,46 @@ TEST_F(GrepCommandLineTest, InvalidHwndTargetResetsRunningFlag)
 	// 同じウィンドウで、もう一度 Grep できる(再入とみなされない)
 	ResetDocument();
 	EXPECT_THAT(Grep(L"HIT", L"*.txt", L"X"), Eq(3u));
+}
+
+//! 検索を始める前のエラーで戻るときは、Grep モードにせず、検索キーも文書の変更の有無も変えない(#2884)
+TEST_F(GrepCommandLineTest, FailedStartDoesNotEnterGrepMode)
+{
+	AddBasicFiles();
+	auto pGrepAgent = CEditApp::getInstance()->m_pcGrepAgent;
+	auto pUser32 = (MockUser32*)User32::getInstance();
+	EXPECT_CALL(*pUser32, MessageBoxExW(_, _, _, _, _)).WillRepeatedly(Return(IDOK));
+
+	const std::vector<std::wstring> argsList{
+		Args(L"HIT", LR"(C:\none\*.txt)", L"X"),	// 対象ファイルに絶対パス
+		std::format(LR"(-GREPMODE -GKEY="HIT" -GFILE="*.txt" -GFOLDER="{}" -GOPT=X)", (folder.Path() / L"none").native()),	// 存在しないフォルダー
+		Args(L"HIT", L":HWND:0", L"X"),	// 無効な :HWND:
+	};
+	for (const auto& args : argsList) {
+		ResetDocument();
+		CAppMode::getInstance()->m_szGrepKey[0] = L'\0';
+
+		EXPECT_THAT(RunGrep(ParseGrepCommandLine(args)), Eq(0u)) << args;
+
+		EXPECT_THAT(pGrepAgent->m_bGrepMode, IsFalse()) << args;
+		EXPECT_THAT(CAppMode::getInstance()->m_szGrepKey, StrEq(L"")) << args;
+		EXPECT_THAT(pcEditDoc->m_cDocEditor.IsModified(), IsFalse()) << args;
+	}
+}
+
+//! Grep の結果のウィンドウで次の Grep が始まらなかったときは、前の検索キーが残る(#2884)
+TEST_F(GrepCommandLineTest, FailedStartKeepsPreviousGrepKey)
+{
+	AddBasicFiles();
+	auto pGrepAgent = CEditApp::getInstance()->m_pcGrepAgent;
+	auto pUser32 = (MockUser32*)User32::getInstance();
+	EXPECT_CALL(*pUser32, MessageBoxExW(_, _, _, _, _)).WillOnce(Return(IDOK));
+	EXPECT_THAT(Grep(L"HIT", L"*.txt", L"X"), Eq(3u));
+
+	EXPECT_THAT(Grep(L"other", LR"(C:\none\*.txt)", L"X"), Eq(0u));
+
+	EXPECT_THAT(pGrepAgent->m_bGrepMode, IsTrue());
+	EXPECT_THAT(CAppMode::getInstance()->m_szGrepKey, StrEq(L"HIT"));
 }
 
 namespace {
@@ -963,10 +1234,48 @@ TEST_F(GrepCommandLineTest, ReplaceWriteOpenError)
 	EXPECT_THAT(folder.ReadFile(L"a.txt"), Eq("HIT x HIT\r\nnone\r\nHIT\r\n"));
 }
 
-/*!
-	置換: 元のファイルが共有読み取りで開かれていると消せないので、結果にメッセージを出し、元のファイルは変わらない
+//! 置換: 同じ名前の .skrnew が既にあると、結果にメッセージを出し、元のファイルも .skrnew も変わらない(O の有無によらない)
+TEST_F(GrepCommandLineTest, ReplaceKeepsExistingNewFile)
+{
+	for (const auto opt : { L"X", L"XO" }) {
+		SCOPED_TRACE(opt);
+		ResetDocument();
+		folder.AddFile(L"a.txt", "HIT\r\n");
+		folder.AddFile(L"a.txt.skrnew", "KEEP ME\r\n");
+		EXPECT_THAT(Grep(L"HIT", L"a.txt", opt, LR"(-GREPR="REP")"), Eq(0u));
+		EXPECT_THAT(Contains(GetDocumentText(), ResourcePrefix(STR_GREP_ERR_FILEWRITE)), IsTrue());
+		EXPECT_THAT(folder.ReadFile(L"a.txt"), Eq("HIT\r\n"));
+		EXPECT_THAT(folder.ReadFile(L"a.txt.skrnew"), Eq("KEEP ME\r\n"));
+		EXPECT_THAT(folder.Exists(L"a.txt.skrold"), IsFalse());
+	}
+}
 
-	【現状の制限】書き出した .skrnew は消されずに残る。
+/*!
+	置換: 開けないファイル(共有なしで開かれている)は、検索と同じく、開けなかった理由(共有違反)を付けたメッセージを結果に出し、ファイルは変わらない
+
+	ファイルを開く前に失敗するので、書き込み用の .skrnew も作らない。
+*/
+TEST_F(GrepCommandLineTest, ReplaceFileOpenError)
+{
+	AddBasicFiles();
+	const auto locked = folder.Path() / L"a.txt";
+	HANDLE hLocked = ::CreateFileW(locked.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	ASSERT_THAT(hLocked, Ne(INVALID_HANDLE_VALUE));
+	Grep(L"HIT", L"a.txt", L"X", LR"(-GREPR="REP")");
+	::CloseHandle(hLocked);
+
+	// 文言の「%s」から後ろ(ファイル名・理由・改行)が、共有違反で開けなかったときの行と同じ
+	const auto prefix = ResourcePrefix(STR_GREP_ERR_FILEOPEN);
+	const auto expected = grep::FormatFileOpenError(L"a.txt", ERROR_SHARING_VIOLATION).substr(prefix.length());
+	EXPECT_THAT(Contains(GetDocumentText(), L"\\" + expected), IsTrue());
+	EXPECT_THAT(folder.ReadFile(L"a.txt"), Eq("HIT x HIT\r\nnone\r\nHIT\r\n"));
+	EXPECT_THAT(folder.Exists(L"a.txt.skrnew"), IsFalse());
+}
+
+/*!
+	置換: 元のファイルが共有読み取りで開かれていると置き換えられないので、結果にメッセージを出し、元のファイルは変わらない
+
+	元のファイルが残っているので、書き出した .skrnew は消す。ファイルを閉じれば、そのままもう一度置換できる。
 */
 TEST_F(GrepCommandLineTest, ReplaceLockedFile)
 {
@@ -977,15 +1286,20 @@ TEST_F(GrepCommandLineTest, ReplaceLockedFile)
 	Grep(L"HIT", L"a.txt", L"X", LR"(-GREPR="REP")");
 	::CloseHandle(hLocked);
 
-	EXPECT_THAT(Contains(GetDocumentText(), ResourcePrefix(STR_GREP_REP_ERR_DELETE)), IsTrue());
+	ASSERT_THAT(ResourcePrefix(STR_GREP_REP_ERR_REPLACE).empty(), IsFalse());
+	EXPECT_THAT(Contains(GetDocumentText(), ResourcePrefix(STR_GREP_REP_ERR_REPLACE)), IsTrue());
 	EXPECT_THAT(folder.ReadFile(L"a.txt"), Eq("HIT x HIT\r\nnone\r\nHIT\r\n"));
-	EXPECT_THAT(folder.ReadFile(L"a.txt.skrnew"), Eq("REP x REP\r\nnone\r\nREP\r\n"));	// 【現状の制限】
+	EXPECT_THAT(folder.Exists(L"a.txt.skrnew"), IsFalse());
+
+	ResetDocument();
+	EXPECT_THAT(Grep(L"HIT", L"a.txt", L"X", LR"(-GREPR="REP")"), Eq(3u));
+	EXPECT_THAT(folder.ReadFile(L"a.txt"), Eq("REP x REP\r\nnone\r\nREP\r\n"));
 }
 
 /*!
 	置換 + O(バックアップ): 元のファイルを .skrold に移せないと、結果にメッセージを出し、元のファイルは変わらない
 
-	【現状の制限】書き出した .skrnew は消されずに残る。
+	元のファイルが残っているので、書き出した .skrnew は消す。
 */
 TEST_F(GrepCommandLineTest, ReplaceLockedFileWithBackup)
 {
@@ -1000,7 +1314,23 @@ TEST_F(GrepCommandLineTest, ReplaceLockedFileWithBackup)
 	EXPECT_THAT(Contains(GetDocumentText(), ResourcePrefix(STR_GREP_REP_ERR_REPLACE)), IsTrue());
 	EXPECT_THAT(folder.ReadFile(L"a.txt"), Eq("HIT x HIT\r\nnone\r\nHIT\r\n"));
 	EXPECT_THAT(folder.Exists(L"a.txt.skrold"), IsFalse());
-	EXPECT_THAT(folder.Exists(L"a.txt.skrnew"), IsTrue());	// 【現状の制限】
+	EXPECT_THAT(folder.Exists(L"a.txt.skrnew"), IsFalse());
+}
+
+//! 置換 + O(バックアップ): 元のファイルを置き換えられないときは、前に作った .skrold が残る
+TEST_F(GrepCommandLineTest, ReplaceLockedFileKeepsOldBackup)
+{
+	AddBasicFiles();
+	folder.AddFile(L"a.txt.skrold", "old backup\r\n");
+	const auto path = folder.Path() / L"a.txt";
+	const HANDLE hLocked = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	ASSERT_THAT(hLocked, Ne(INVALID_HANDLE_VALUE));
+	Grep(L"HIT", L"a.txt", L"XO", LR"(-GREPR="REP")");
+	::CloseHandle(hLocked);
+
+	EXPECT_THAT(Contains(GetDocumentText(), LS(STR_GREP_REP_ERR_REPLACE)), IsTrue());
+	EXPECT_THAT(folder.ReadFile(L"a.txt"), Eq("HIT x HIT\r\nnone\r\nHIT\r\n"));
+	EXPECT_THAT(folder.ReadFile(L"a.txt.skrold"), Eq("old backup\r\n"));
 }
 
 //! Grep は隠し・読み取り専用・システムのファイルも検索する(除外のオプションはファイルツリーでだけ使われる)
@@ -1027,16 +1357,42 @@ TEST_F(GrepCommandLineTest, FixedUtf8BomOnlyAndInvalidBytes)
 }
 
 /*!
-	-GCODE に範囲外の値: CCommandLine はそのまま持ち、Grep は止まらずに終わる
-
-	【要実測】ファイルを開くときの文字コードの扱いによる。初回の結果で期待値を確定する。
-	落ちる・止まる場合は不具合として別の Issue にする。
+	-GCODE に範囲外の値: CCommandLine はそのまま持ち、Grep はエラーメッセージを出して何もしない
 */
 TEST_F(GrepCommandLineTest, CharsetOutOfRange)
 {
 	AddBasicFiles();
 	EXPECT_THAT(ParseGrepCommandLine(Args(L"HIT", L"a.txt", L"X", L"-GCODE=99999")).nGrepCharSet, Eq(ECodeType(99999)));
-	EXPECT_THAT(Grep(L"HIT", L"a.txt", L"X", L"-GCODE=99999"), Eq(3u));
+
+	std::wstring shown;
+	auto pUser32 = (MockUser32*)User32::getInstance();
+	EXPECT_CALL(*pUser32, MessageBoxExW(_, _, _, _, _)).WillOnce(Invoke([&shown](HWND, LPCWSTR text, LPCWSTR, UINT, WORD) {
+		shown = text ? text : L"";
+		return IDOK;
+	}));
+	EXPECT_THAT(Grep(L"HIT", L"a.txt", L"X", L"-GCODE=99999"), Eq(0u));
+
+	std::wstring expected(LS(STR_GREP_ERR_CHARSET));
+	expected.replace(expected.find(L"%d"), 2, L"99999");
+	EXPECT_THAT(shown, Eq(expected));
+	EXPECT_THAT(LineContaining(GetDocumentText(), L"a.txt("), IsEmpty());
+}
+
+//! 文字コードセットの指定: 自動判別・文字コードセット・使えるコードページ・1200・1201 だけを通す
+TEST(GrepCharSet, IsValidGrepCharSet)
+{
+	EXPECT_THAT(grep::IsValidGrepCharSet(CODE_AUTODETECT), IsTrue());
+	EXPECT_THAT(grep::IsValidGrepCharSet(CODE_SJIS), IsTrue());
+	EXPECT_THAT(grep::IsValidGrepCharSet(CODE_UTF8), IsTrue());
+	EXPECT_THAT(grep::IsValidGrepCharSet(CODE_UTF32LE), IsTrue());
+	EXPECT_THAT(grep::IsValidGrepCharSet(CODE_CPACP), IsTrue());
+	EXPECT_THAT(grep::IsValidGrepCharSet(ECodeType(932)), IsTrue());
+	EXPECT_THAT(grep::IsValidGrepCharSet(ECodeType(1200)), IsTrue());
+	EXPECT_THAT(grep::IsValidGrepCharSet(ECodeType(1201)), IsTrue());
+	EXPECT_THAT(grep::IsValidGrepCharSet(CODE_CODEMAX), IsFalse());
+	EXPECT_THAT(grep::IsValidGrepCharSet(ECodeType(50)), IsFalse());
+	EXPECT_THAT(grep::IsValidGrepCharSet(ECodeType(99999)), IsFalse());
+	EXPECT_THAT(grep::IsValidGrepCharSet(CODE_ERROR), IsFalse());
 }
 
 // ---------------------------------------------------------------------------
@@ -1479,6 +1835,97 @@ TEST_F(GrepReplaceDetailTest, PasteRegexLineEndKeepsEol)
 	EXPECT_THAT(folder.ReadFile(L"p.txt"), Eq("HITZ\r\nxZ\r\n"));
 }
 
+/*!
+	@brief C(クリップボードから貼り付け)の、ラインモード貼り付けと改行コードの変換のテスト
+
+	クリップボードは OleGetClipboard() をモックにして、行コピーの印の有無を選んで渡す。
+	共通設定の 2 つ(ラインモード貼り付けを可能にする・改行コードを変換して貼り付ける)は、テストごとに決めて、終わったら戻す。
+	文書の改行コードは既定の CRLF。
+	Grep置換は行データに対応しないので、ラインモード貼り付けが可能でも、行コピーは普通のテキストとして置換する。
+*/
+struct GrepReplacePasteModeTest : public GrepReplaceDetailTest {
+	CommonSetting_Edit& edit = GetDllShareData().m_Common.m_sEdit;
+	const bool savedLineModePaste = edit.m_bEnableLineModePaste;
+	const bool savedConvertEol = edit.m_bConvertEOLPaste;
+
+	void TearDown() override
+	{
+		Ole32::resetInstance();
+		edit.m_bEnableLineModePaste = savedLineModePaste;
+		edit.m_bConvertEOLPaste = savedConvertEol;
+		GrepReplaceDetailTest::TearDown();
+	}
+
+	//! 共通設定を決める
+	void SetPasteMode(bool bLineModePaste, bool bConvertEol) const
+	{
+		edit.m_bEnableLineModePaste = bLineModePaste;
+		edit.m_bConvertEOLPaste = bConvertEol;
+	}
+
+	//! クリップボードの中身を text にする。bLineSelect なら行コピーの印(MSDEVLineSelect など)を付ける
+	static void SetClipboardData(std::wstring_view text, bool bLineSelect)
+	{
+		Ole32::setInstance<MockOle32>();
+		auto pOle32 = static_cast<MockOle32*>(Ole32::getInstance());
+		EXPECT_CALL(*pOle32, OleGetClipboard(_))
+			.WillOnce([clip = std::wstring(text), bLineSelect](LPDATAOBJECT* ppDataObject) {
+				const auto data = CDataObject::make_instance(clip, false, bLineSelect);
+				*ppDataObject = data;
+				data->AddRef();	// 受け取った側が Release する
+				return S_OK;
+			});
+	}
+
+	//! p.txt の HIT を、クリップボードの中身で置換して、置換後のファイルを返す
+	std::string ReplaceByClipboard() const
+	{
+		folder.AddFile(L"p.txt", "aHITb\r\n");
+		EXPECT_THAT(Grep(L"HIT", L"p.txt", L"XC", LR"(-GREPR="unused")"), Eq(1u));
+		return folder.ReadFile(L"p.txt");
+	}
+};
+
+//! ラインモード貼り付けが可能でなければ、行コピーでも改行コードを足さない
+TEST_F(GrepReplacePasteModeTest, LineModeDisabled)
+{
+	SetPasteMode(false, false);
+	SetClipboardData(L"Z", true);
+	EXPECT_THAT(ReplaceByClipboard(), Eq("aZb\r\n"));
+}
+
+//! ラインモード貼り付けが可能でも、行コピーは普通のテキストとして置換する(改行コードを足さない)
+TEST_F(GrepReplacePasteModeTest, LineModeEnabledPastesAsText)
+{
+	SetPasteMode(true, false);
+	SetClipboardData(L"Z", true);
+	EXPECT_THAT(ReplaceByClipboard(), Eq("aZb\r\n"));
+}
+
+//! 行コピーの中身が改行で終わっていれば、その改行もそのまま置換する
+TEST_F(GrepReplacePasteModeTest, LineModeKeepsTrailingEol)
+{
+	SetPasteMode(true, false);
+	SetClipboardData(L"Z\n", true);
+	EXPECT_THAT(ReplaceByClipboard(), Eq("aZ\nb\r\n"));
+}
+
+//! 改行コードを変換して貼り付けるなら、中身の改行コード(LF・CR)を文書の改行コードにする
+TEST_F(GrepReplacePasteModeTest, ConvertsEol)
+{
+	SetPasteMode(false, true);
+	SetClipboardData(L"Y\nZ\rW", false);
+	EXPECT_THAT(ReplaceByClipboard(), Eq("aY\r\nZ\r\nWb\r\n"));
+}
+
+//! 両方がオンでも、行コピーには改行コードを足さず、中身の改行コードだけを変換する
+TEST_F(GrepReplacePasteModeTest, LineModeAndConvertEol)
+{
+	SetPasteMode(true, true);
+	SetClipboardData(L"Y\nZ", true);
+	EXPECT_THAT(ReplaceByClipboard(), Eq("aY\r\nZb\r\n"));
+}
+
 //! F(ファイル毎最初のみ): 結果に出すのは最初の 1 件だけで、置換はすべて行い、置換した数を返す
 TEST_F(GrepReplaceDetailTest, FileOnlyReplacesAll)
 {
@@ -1602,6 +2049,35 @@ TEST_F(GrepReplaceDetailTest, BackupNoHitKeepsOldBackup)
 	EXPECT_THAT(folder.ReadFile(L"b.txt.skrold"), Eq("keep\r\n"));
 }
 
+/*!
+	O(バックアップ): *.* で見つかっても、前に作った .skrold と、残っている .skrnew は置換しない
+
+	同じ Grep 置換をもう一度実行した場合。元のファイルにはもう一致が無く、置換前の内容は .skrold にしか無い。
+*/
+TEST_F(GrepReplaceDetailTest, BackupIsNotReplaced)
+{
+	folder.AddFile(L"a.txt", "HIT\r\n");
+	EXPECT_THAT(Grep(L"HIT", L"*.*", L"XO", LR"(-GREPR="REP")"), Eq(1u));
+	folder.AddFile(L"b.txt.SKRNEW", "HIT\r\n");
+
+	ResetDocument();
+	EXPECT_THAT(Grep(L"HIT", L"*.*", L"XO", LR"(-GREPR="REP")"), Eq(0u));
+	EXPECT_THAT(folder.ReadFile(L"a.txt"), Eq("REP\r\n"));
+	EXPECT_THAT(folder.ReadFile(L"a.txt.skrold"), Eq("HIT\r\n"));
+	EXPECT_THAT(folder.Exists(L"a.txt.skrold.skrold"), IsFalse());
+	EXPECT_THAT(folder.ReadFile(L"b.txt.SKRNEW"), Eq("HIT\r\n"));
+}
+
+//! O が無ければ、.skrold も普通のファイルとして置換する。検索では、O があっても .skrold を検索する
+TEST_F(GrepReplaceDetailTest, OldBackupWithoutBackupOption)
+{
+	folder.AddFile(L"a.txt.skrold", "HIT\r\n");
+	EXPECT_THAT(Grep(L"HIT", L"*.*", L"XO"), Eq(1u));
+	ResetDocument();
+	EXPECT_THAT(Grep(L"HIT", L"*.*", L"X", LR"(-GREPR="REP")"), Eq(1u));
+	EXPECT_THAT(folder.ReadFile(L"a.txt.skrold"), Eq("REP\r\n"));
+}
+
 //! 単語単位: 検索語が 2 つの単語なら、どちらの単語も置換する(つながった語句ではない)
 TEST_F(GrepReplaceDetailTest, WordOnlyMultipleWordsKey)
 {
@@ -1623,6 +2099,72 @@ TEST_F(GrepReplaceDetailTest, SubFoldersWithBackup)
 	EXPECT_THAT(folder.Exists(LR"(sub\deep\c.txt.skrold)"), IsFalse());
 }
 
+//! 同じフォルダーを 2 回指定しても、ファイルは 1 回だけ置換し、バックアップに置換前の内容が残る。作ったバックアップも置換しない
+TEST_F(GrepReplaceDetailTest, SameFolderTwiceReplacesOnce)
+{
+	folder.AddFile(L"a.txt", "HIT\r\n");
+	const auto path = folder.Path().native();
+	const auto args = std::format(LR"(-GREPMODE -GKEY="HIT" -GFILE="*.*" -GFOLDER="{}\;{}" -GOPT=XO -GREPR="HIT!")", path, path);
+	EXPECT_THAT(RunGrep(ParseGrepCommandLine(args)), Eq(1u));
+	EXPECT_THAT(folder.ReadFile(L"a.txt"), Eq("HIT!\r\n"));
+	EXPECT_THAT(folder.ReadFile(L"a.txt.skrold"), Eq("HIT\r\n"));
+	EXPECT_THAT(folder.Exists(L"a.txt.skrold.skrold"), IsFalse());
+}
+
+//! フォルダーとそのサブフォルダーを指定しても(S: サブフォルダーも検索)、サブフォルダーのファイルは 1 回だけ置換する
+TEST_F(GrepReplaceDetailTest, NestedFoldersReplaceOnce)
+{
+	folder.AddFile(L"a.txt", "HIT\r\n");
+	folder.AddFile(LR"(sub\b.txt)", "HIT\r\n");
+	const auto path = folder.Path().native();
+	const auto args = std::format(LR"(-GREPMODE -GKEY="HIT" -GFILE="*.txt" -GFOLDER="{};{}\sub" -GOPT=XSO -GREPR="HIT!")", path, path);
+	EXPECT_THAT(RunGrep(ParseGrepCommandLine(args)), Eq(2u));
+	EXPECT_THAT(folder.ReadFile(L"a.txt"), Eq("HIT!\r\n"));
+	EXPECT_THAT(folder.ReadFile(LR"(sub\b.txt)"), Eq("HIT!\r\n"));
+	EXPECT_THAT(folder.ReadFile(LR"(sub\b.txt.skrold)"), Eq("HIT\r\n"));
+}
+
+//! 同じファイルが違う書き方のパス(sub1\..\a.txt と sub2\..\a.txt)で見つかっても、1 回だけ置換する
+TEST_F(GrepReplaceDetailTest, ParentFolderKeyReplacesOnce)
+{
+	folder.AddFile(LR"(top\a.txt)", "HIT\r\n");
+	folder.AddFolder(LR"(top\sub1)");
+	folder.AddFolder(LR"(top\sub2)");
+	const auto args = std::format(LR"(-GREPMODE -GKEY="HIT" -GFILE="..\a.txt" -GFOLDER="{}\top" -GOPT=XS -GREPR="HIT!")", folder.Path().native());
+	EXPECT_THAT(RunGrep(ParseGrepCommandLine(args)), Eq(1u));
+	EXPECT_THAT(folder.ReadFile(LR"(top\a.txt)"), Eq("HIT!\r\n"));
+}
+
+//! ファイルの指定に .. を書くと、検索するフォルダーの外のファイルも置換する(利用者が書いた指定のとおりに扱い、エラーにしない)
+TEST_F(GrepReplaceDetailTest, ParentFolderKeyReplacesOutsideFolder)
+{
+	folder.AddFile(LR"(top\p.txt)", "HIT\r\n");
+	folder.AddFile(LR"(top\sub\a.txt)", "HIT\r\n");
+	const auto args = std::format(LR"(-GREPMODE -GKEY="HIT" -GFILE="..\*.txt" -GFOLDER="{}\top\sub" -GOPT=X -GREPR="HIT!")", folder.Path().native());
+	EXPECT_THAT(RunGrep(ParseGrepCommandLine(args)), Eq(1u));
+	EXPECT_THAT(folder.ReadFile(LR"(top\p.txt)"), Eq("HIT!\r\n"));
+	EXPECT_THAT(folder.ReadFile(LR"(top\sub\a.txt)"), Eq("HIT\r\n"));	// .. のフォルダーだけが対象
+}
+
+//! 同じファイルを .\*.txt と *.txt の両方で指定しても、1 回だけ置換し、バックアップに置換前の内容が残る
+TEST_F(GrepReplaceDetailTest, CurrentFolderKeyReplacesOnce)
+{
+	folder.AddFile(L"a.txt", "HIT\r\n");
+	EXPECT_THAT(Grep(L"HIT", LR"(.\*.txt;*.txt)", L"XO", LR"(-GREPR="HIT!")"), Eq(1u));
+	EXPECT_THAT(folder.ReadFile(L"a.txt"), Eq("HIT!\r\n"));
+	EXPECT_THAT(folder.ReadFile(L"a.txt.skrold"), Eq("HIT\r\n"));
+}
+
+//! 検索だけの Grep では、.. の指定で見つかった回数だけ結果に出る(サブフォルダーが 2 つなら、親のファイルは 2 回)
+TEST_F(GrepReplaceDetailTest, ParentFolderKeySearchFindsPerSubFolder)
+{
+	folder.AddFile(LR"(top\q.txt)", "HIT\r\n");
+	folder.AddFolder(LR"(top\sub1)");
+	folder.AddFolder(LR"(top\sub2)");
+	const auto args = std::format(LR"(-GREPMODE -GKEY="HIT" -GFILE="..\*.txt" -GFOLDER="{}\top" -GOPT=XS)", folder.Path().native());
+	EXPECT_THAT(RunGrep(ParseGrepCommandLine(args)), Eq(2u));
+}
+
 //! 文字コード固定の UTF-16LE(BOM なし): BOM を付けずに書き戻す
 TEST_F(GrepReplaceDetailTest, Utf16WithoutBom)
 {
@@ -1642,6 +2184,67 @@ TEST_F(GrepReplaceDetailTest, ReplacementNotInCharset)
 	const auto extra = std::format(LR"(-GREPR="{}" -GCODE={})", L"\U0001F600", int(CODE_SJIS));	// 😀
 	EXPECT_THAT(Grep(L"HIT", L"s.txt", L"X", extra), Eq(1u));
 	EXPECT_THAT(folder.ReadFile(L"s.txt"), Eq("?\r\n"));	// 【現状の制限】
+}
+
+/*!
+	置換しなかった行は、元のバイト列のまま書く
+
+	JIS の行には、読んだ後に書き直すと変わるものを入れる(どれも置換する行の前と後ろに置く)。
+	- 旧 JIS のエスケープシーケンス(ESC $ @ と ESC ( J)。書き直すと ESC $ B と ESC ( B になる
+	- JIS では使わないバイト(0x80)。書き直すと「?」になる
+ */
+TEST_F(GrepReplaceDetailTest, KeepsBytesOfLinesWithoutMatch)
+{
+	const std::string kept = "\x1b" "$@" "F|" "\x1b" "(J" "\r\n" "a\x80" "b\r\n";	// 1 行目は「日」
+	folder.AddFile(L"j.txt", kept + "HIT\r\n" + kept);
+	EXPECT_THAT(Grep(L"HIT", L"j.txt", L"X", std::format(LR"(-GREPR="REP" -GCODE={})", int(CODE_JIS))), Eq(1u));
+	EXPECT_THAT(folder.ReadFile(L"j.txt"), Eq(kept + "REP\r\n" + kept));
+}
+
+//! BOM のあるファイルの 1 行目に一致が無くても、BOM は 1 つだけ書く
+TEST_F(GrepReplaceDetailTest, BomIsWrittenOnceWhenFirstLineHasNoMatch)
+{
+	folder.AddFile(L"u.txt", std::string(Utf8Bom) + "none\r\nHIT\r\nnone\r\n");
+	EXPECT_THAT(Grep(L"HIT", L"u.txt", L"X", LR"(-GREPR="REP")"), Eq(1u));
+	EXPECT_THAT(folder.ReadFile(L"u.txt"), Eq(std::string(Utf8Bom) + "none\r\nREP\r\nnone\r\n"));
+}
+
+//! UTF-7: 置換しない行も変換して書く(1 行ごとの元のバイト列が分からないため)。行は抜けも重なりもしない
+TEST_F(GrepReplaceDetailTest, Utf7LinesWithoutMatch)
+{
+	folder.AddFile(L"u7.txt", "+ZeU-\r\nHIT\r\nnone\r\n");	// 1 行目は「日」
+	EXPECT_THAT(Grep(L"HIT", L"u7.txt", L"X", std::format(LR"(-GREPR="REP" -GCODE={})", int(CODE_UTF7))), Eq(1u));
+	EXPECT_THAT(folder.ReadFile(L"u7.txt"), Eq("+ZeU-\r\nREP\r\nnone\r\n"));
+}
+
+/*!
+	置換しても、元のファイルの作成日時と代替データストリームを引き継ぐ(O の有無によらない)
+
+	置き換えに使う ReplaceFileW() の働きによる。一時フォルダーが NTFS にあることが前提。
+ */
+TEST_F(GrepReplaceDetailTest, KeepsCreationTimeAndNamedStream)
+{
+	for (const auto opt : { L"X", L"XO" }) {
+		SCOPED_TRACE(opt);
+		ResetDocument();
+		folder.AddFile(L"a.txt", "HIT\r\n");
+		folder.AddFile(L"a.txt:memo", "stream");
+		const auto path = folder.Path() / L"a.txt";
+		const FILETIME created{ 0, 0x01C00000 };	// 2000 年
+		const HANDLE hFile = ::CreateFileW(path.c_str(), FILE_WRITE_ATTRIBUTES, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+		ASSERT_THAT(hFile, Ne(INVALID_HANDLE_VALUE));
+		const BOOL set = ::SetFileTime(hFile, &created, nullptr, nullptr);
+		::CloseHandle(hFile);
+		ASSERT_THAT(set, Ne(FALSE));	// 前提
+
+		EXPECT_THAT(Grep(L"HIT", L"a.txt", opt, LR"(-GREPR="REP")"), Eq(1u));
+
+		EXPECT_THAT(folder.ReadFile(L"a.txt"), Eq("REP\r\n"));
+		EXPECT_THAT(folder.ReadFile(L"a.txt:memo"), Eq("stream"));
+		WIN32_FILE_ATTRIBUTE_DATA data{};
+		ASSERT_THAT(::GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data), Ne(FALSE));
+		EXPECT_THAT(::CompareFileTime(&data.ftCreationTime, &created), Eq(0));
+	}
 }
 
 /*!
@@ -1668,27 +2271,34 @@ TEST_F(GrepReplaceDetailTest, LargeFileFlushesBuffer)
 }
 
 /*!
-	置換に失敗したファイル(読み取り専用で消せない)は、置換した数に数えない
+	置換に失敗したファイル(読み取り専用で置き換えられない)は、書き換えないので、置換した数に数えない
 
-	今は数えるので DISABLED_ にしている(#2743 の 5)。ファイルは変わらない。
+	同じ Grep で書き換えたファイルの一致だけを数える。
  */
-TEST_F(GrepReplaceDetailTest, DISABLED_FailedReplaceIsNotCounted)
+TEST_F(GrepReplaceDetailTest, FailedReplaceIsNotCounted)
 {
-	folder.AddFile(L"ro.txt", "HIT\r\n", FILE_ATTRIBUTE_READONLY);
-	EXPECT_THAT(Grep(L"HIT", L"ro.txt", L"X", LR"(-GREPR="REP")"), Eq(0u));
+	folder.AddFile(L"a.txt", "HIT\r\n");
+	folder.AddFile(L"ro.txt", "HIT HIT\r\n", FILE_ATTRIBUTE_READONLY);
+	folder.AddFile(L"z.txt", "HIT\r\n");
+	EXPECT_THAT(Grep(L"HIT", L"*.txt", L"X", LR"(-GREPR="REP")"), Eq(2u));
+	EXPECT_THAT(folder.ReadFile(L"a.txt"), Eq("REP\r\n"));
+	EXPECT_THAT(folder.ReadFile(L"ro.txt"), Eq("HIT HIT\r\n"));
+	EXPECT_THAT(folder.ReadFile(L"z.txt"), Eq("REP\r\n"));
 }
 
 /*!
-	O(バックアップ): 読み取り専用のファイルも、元のファイルを .skrold に移せるので置換できる
+	O(バックアップ): 読み取り専用のファイルは、O があっても置き換えられないので、結果にメッセージを出し、元のファイルは変わらない
 
-	O が無いと消せずに失敗する(ReplaceReadOnlyFile)。
+	O が無いときと同じ(ReplaceReadOnlyFile)。
+	置き換えに失敗したファイルは、置換した数に数えない(FailedReplaceIsNotCounted)。
  */
 TEST_F(GrepReplaceDetailTest, ReadOnlyFileWithBackup)
 {
 	folder.AddFile(L"ro.txt", "HIT\r\n", FILE_ATTRIBUTE_READONLY);
-	EXPECT_THAT(Grep(L"HIT", L"ro.txt", L"XO", LR"(-GREPR="REP")"), Eq(1u));
-	EXPECT_THAT(folder.ReadFile(L"ro.txt"), Eq("REP\r\n"));
-	EXPECT_THAT(folder.ReadFile(L"ro.txt.skrold"), Eq("HIT\r\n"));
+	EXPECT_THAT(Grep(L"HIT", L"ro.txt", L"XO", LR"(-GREPR="REP")"), Eq(0u));
+	EXPECT_THAT(Contains(GetDocumentText(), LS(STR_GREP_REP_ERR_REPLACE)), IsTrue());
+	EXPECT_THAT(folder.ReadFile(L"ro.txt"), Eq("HIT\r\n"));
+	EXPECT_THAT(folder.Exists(L"ro.txt.skrold"), IsFalse());
 }
 
 // ---------------------------------------------------------------------------
@@ -1743,6 +2353,91 @@ TEST_F(GrepCommandLineTest, ExceptFileRegexpInvalid)
 }
 
 // ---------------------------------------------------------------------------
+// 正規表現ライブラリを読み込めないとき
+// ---------------------------------------------------------------------------
+
+/*!
+	@brief bregonig.dll は読み込めるが、初期化に失敗する CBregexp
+
+	DLL 名の候補を読み込めたかどうかは DLL の置き場所で変わるので、読み込みは製品のとおり(実行ファイルのフォルダーの bregonig.dll)にし、
+	初期化(関数のアドレスの取得)だけを失敗させる。
+*/
+class UninitializableRegexp : public CBregexp {
+protected:
+	bool InitDllImp() override { return false; }
+};
+
+/*!
+	@brief 正規表現ライブラリの初期化(InitRegexp())に失敗するときのテスト
+
+	DLL 名の候補は、共通設定の DLL 名、クラスが定義している DLL 名(bregonig.dll)の順なので、
+	製品の CBregexp では bregonig.dll を読み込めてしまう。
+	読み込めないときは DLL 名を差し替えた CBregexp(TExtModule.hpp)を、初期化できないときは UninitializableRegexp を渡す。
+	共通設定の DLL 名は空にする(空でないと、先にその名前で読み込む)。
+*/
+struct RegexpDllTest : public GrepCommandLineTest {
+	SFilePath& regexpLib = GetDllShareData().m_Common.m_sSearch.m_szRegexpLib;
+	const std::wstring savedRegexpLib{ regexpLib.c_str() };
+	std::wstring shownText;
+	std::wstring shownCaption;
+
+	void SetUp() override
+	{
+		GrepCommandLineTest::SetUp();
+		regexpLib.Assign(L"");
+	}
+
+	void TearDown() override
+	{
+		regexpLib.Assign(savedRegexpLib.c_str());
+		GrepCommandLineTest::TearDown();
+	}
+
+	//! メッセージが 1 回だけ出るとして、本文と題を受け取る
+	void ExpectMessage()
+	{
+		auto pUser32 = static_cast<MockUser32*>(User32::getInstance());
+		EXPECT_CALL(*pUser32, MessageBoxExW(_, _, _, _, _)).WillOnce(Invoke([this](HWND, LPCWSTR text, LPCWSTR caption, UINT, WORD) {
+			shownText = text ? text : L"";
+			shownCaption = caption ? caption : L"";
+			return IDOK;
+		}));
+	}
+};
+
+//! DLL が見つからなければ、「読み込めない」のメッセージを出して失敗する
+TEST_F(RegexpDllTest, LoadFailure)
+{
+	TUnresolvedExtModule<CBregexp> regexp;
+	ExpectMessage();
+
+	EXPECT_THAT(InitRegexp(nullptr, regexp, true), IsFalse());
+	EXPECT_THAT(shownText, Eq(std::wstring(LS(STR_BREGONIG_LOAD))));
+	EXPECT_THAT(shownCaption, Eq(std::wstring(LS(STR_BREGONIG_TITLE))));
+}
+
+//! DLL は読み込めたが初期化に失敗すれば、「初期化できない」のメッセージを出して失敗する
+TEST_F(RegexpDllTest, InitFailure)
+{
+	UninitializableRegexp regexp;
+	ExpectMessage();
+
+	EXPECT_THAT(InitRegexp(nullptr, regexp, true), IsFalse());
+	EXPECT_THAT(shownText, Eq(std::wstring(LS(STR_BREGONIG_INIT))));
+	EXPECT_THAT(shownCaption, Eq(std::wstring(LS(STR_BREGONIG_TITLE))));
+}
+
+//! メッセージを出さない指定なら、失敗するだけ
+TEST_F(RegexpDllTest, FailureWithoutMessage)
+{
+	TUnresolvedExtModule<CBregexp> regexp;
+	auto pUser32 = static_cast<MockUser32*>(User32::getInstance());
+	EXPECT_CALL(*pUser32, MessageBoxExW(_, _, _, _, _)).Times(0);
+
+	EXPECT_THAT(InitRegexp(nullptr, regexp, false), IsFalse());
+}
+
+// ---------------------------------------------------------------------------
 // 編集中のテキストから検索(-GFILE=":HWND:<ウィンドウハンドル>")
 // ---------------------------------------------------------------------------
 
@@ -1791,6 +2486,7 @@ public:
 
 	void Destroy()
 	{
+		RemoveFromEditNodes();
 		if (m_hWnd) {
 			::DestroyWindow(m_hWnd);
 			m_hWnd = nullptr;
@@ -1800,6 +2496,32 @@ public:
 	//! この行(0 始まり)の要求にエラー(-2)を返す
 	void SetErrorLine(size_t nLine) noexcept { m_nErrorLine = nLine; }
 
+	//! 文書の情報(MYWM_GETFILEINFO)を返した後に、ウィンドウを閉じる(Grep の途中で文書のウィンドウが閉じられたとき)
+	void SetDestroyOnFileInfo() noexcept { m_bDestroyOnFileInfo = true; }
+
+	//! Grep の結果のウィンドウにする(パスは空で作っておく)
+	void SetGrep(std::wstring key)
+	{
+		m_bGrep = true;
+		m_grepKey = std::move(key);
+	}
+
+	//! 文書に未保存の変更があることにする
+	void SetModified() noexcept { m_bModified = true; }
+
+	//! 編集ウィンドウの一覧に、無題の番号 nId で載せる。ウィンドウを閉じるときに一覧から外す
+	void AddToEditNodes(int nId)
+	{
+		auto& nodes = GetDllShareData().m_sNodes;
+		EditNode node{};
+		node.m_nGroup = 1;
+		node.m_hWnd = m_hWnd;
+		node.m_nId = nId;
+		nodes.m_pEditArr[nodes.m_nEditArrNum] = node;
+		++nodes.m_nEditArrNum;
+		m_bInEditNodes = true;
+	}
+
 private:
 	static LRESULT CALLBACK WndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
 	{
@@ -1807,12 +2529,15 @@ private:
 			const auto pcs = reinterpret_cast<const CREATESTRUCTW*>(lParam);
 			::SetWindowLongPtrW(hWnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(pcs->lpCreateParams));
 		}
-		if (const auto self = reinterpret_cast<const FakeEditWindow*>(::GetWindowLongPtrW(hWnd, GWLP_USERDATA))) {
+		if (const auto self = reinterpret_cast<FakeEditWindow*>(::GetWindowLongPtrW(hWnd, GWLP_USERDATA))) {
 			switch (uMsg) {
 			case MYWM_GETLINECOUNT:
 				return LRESULT(self->m_lines.size());
 			case MYWM_GETFILEINFO:
 				self->OnGetFileInfo();
+				if (self->m_bDestroyOnFileInfo) {
+					self->Destroy();
+				}
 				return 0;
 			case MYWM_GETLINEDATA:
 				return self->OnGetLineData(size_t(wParam), int(lParam));
@@ -1829,6 +2554,22 @@ private:
 		info = EditInfo();
 		info.m_szPath.Assign(m_path.c_str());
 		info.m_nCharCode = m_charCode;
+		info.m_bIsModified = m_bModified;
+		info.m_bIsGrep = m_bGrep;
+		info.m_szGrepKey.Assign(m_grepKey.c_str());
+	}
+
+	//! 編集ウィンドウの一覧から外す
+	void RemoveFromEditNodes()
+	{
+		if (!m_bInEditNodes) {
+			return;
+		}
+		m_bInEditNodes = false;
+		auto& nodes = GetDllShareData().m_sNodes;
+		const auto first = nodes.m_pEditArr;
+		const auto last = std::remove_if(first, first + nodes.m_nEditArrNum, [this](const EditNode& node) { return node.m_hWnd == m_hWnd; });
+		nodes.m_nEditArrNum = int(last - first);
 	}
 
 	//! CEditWnd と同じ約束: 0 以上はオフセットより後ろの長さ(0 は EOF)、負はエラー。共有のワークバッファーに入るだけ写す
@@ -1855,6 +2596,11 @@ private:
 	std::vector<std::wstring> m_lines;
 	ECodeType m_charCode;
 	size_t m_nErrorLine = SIZE_MAX;
+	bool m_bDestroyOnFileInfo = false;
+	bool m_bModified = false;
+	bool m_bGrep = false;
+	std::wstring m_grepKey;
+	bool m_bInEditNodes = false;
 	bool m_bRegistered = false;
 	HWND m_hWnd = nullptr;
 };
@@ -1867,6 +2613,12 @@ private:
 */
 struct GrepHwndTargetTest : public GrepOutputSnapshotTest {
 	std::wstring DocPath() const { return (folder.Path() / L"doc.txt").native(); }
+
+	//! パスが空の文書の、結果のファイル名(ハンドルは、ポインターの幅まで 0 を詰めた 16 進)
+	static std::wstring UntitledName(HWND hWnd, std::wstring_view tag)
+	{
+		return std::format(L":HWND:[{:0{}x}]{}", reinterpret_cast<std::uintptr_t>(hWnd), sizeof(HWND) * 2, tag);
+	}
 };
 
 //! 文書の各行を検索する。結果のパスは文書のファイル名
@@ -1906,6 +2658,40 @@ TEST_F(GrepHwndTargetTest, UntitledWindowNotInListIsHandleError)
 
 	EXPECT_THAT(Grep(L"HIT", window.Target(), L"X"), Eq(0u));
 	EXPECT_THAT(Contains(GetDocumentText(), L"HWND handle error."), IsTrue());
+}
+
+/*!
+	パスが空の文書(無題)で、編集ウィンドウの一覧にあるウィンドウは、ハンドルと無題の番号を結果のファイル名にする
+
+	見出しの検索対象は「Window:[無題<番号>]」になる。
+	文字コードセットを SJIS にして、名前に文字コードセットが付かないようにする。
+*/
+TEST_F(GrepHwndTargetTest, UntitledWindowInList)
+{
+	FakeEditWindow window(L"", { L"alpha HIT one\r\n" }, CODE_SJIS);
+	ASSERT_THAT(window.GetHwnd(), Ne(nullptr));
+	window.AddToEditNodes(7);
+	const auto title = std::format(L"{}7", LS(STR_NO_TITLE1));
+
+	const auto expected = UntitledName(window.GetHwnd(), title) + L"(1,7): HIT\r\n";
+	EXPECT_THAT(GrepStdout(L"HIT", window.Target(), L"1"), StrEq(expected));
+
+	ResetDocument();
+	EXPECT_THAT(Grep(L"HIT", window.Target(), L"X"), Eq(1u));
+	const auto header = std::format(L"{}Window:[{}]", LS(STR_GREP_SEARCH_TARGET), title);
+	EXPECT_THAT(Contains(GetDocumentText(), header), IsTrue()) << header;
+}
+
+//! Grep の結果のウィンドウは、検索キーではなく「(Grep)」を結果のファイル名にする(検索キーがタグとぶつかることがあるため)
+TEST_F(GrepHwndTargetTest, GrepWindowIsNamedGrep)
+{
+	FakeEditWindow window(L"", { L"alpha HIT one\r\n" });
+	ASSERT_THAT(window.GetHwnd(), Ne(nullptr));
+	window.SetGrep(L"(1,1)");
+	window.AddToEditNodes(3);
+
+	const auto expected = UntitledName(window.GetHwnd(), L"(Grep)") + L"(1,7): HIT\r\n";
+	EXPECT_THAT(GrepStdout(L"HIT", window.Target(), L"1"), StrEq(expected));
 }
 
 //! 該当行(P): CRLF・LF・CR・改行なし(最後の行)のどれでも、改行コードを除いて出力する
@@ -1957,6 +2743,18 @@ TEST_F(GrepHwndTargetTest, EmptyKeyListsDocumentName)
 	const std::wstring expected = DocPath() + L"\r\n";
 	DWORD hitCount = 0;
 	EXPECT_THAT(GrepStdout(L"", window.Target(), L"1", &hitCount), StrEq(expected));
+	EXPECT_THAT(hitCount, Eq(1u));
+}
+
+//! 検索キーが空で自動判別(K)のときも、文書の文字コードを出す(文書のファイルは無いので、ファイルからは判別できない)
+TEST_F(GrepHwndTargetTest, EmptyKeyCodeNameFromWindow)
+{
+	FakeEditWindow window(DocPath(), { L"alpha HIT one\r\n" }, CODE_EUC);
+	ASSERT_THAT(window.GetHwnd(), Ne(nullptr));
+
+	const std::wstring expected = DocPath() + CodeBracket(CODE_EUC) + L"\r\n";
+	DWORD hitCount = 0;
+	EXPECT_THAT(GrepStdout(L"", window.Target(), L"1K", &hitCount), StrEq(expected));
 	EXPECT_THAT(hitCount, Eq(1u));
 }
 
@@ -2014,15 +2812,40 @@ TEST_F(GrepHwndTargetTest, StopsAtLineDataError)
 	EXPECT_THAT(hitCount, Eq(1u));
 }
 
-//! 置換(-GREPR)を指定しても、:HWND: では検索だけを行い、文書と同じ名前のファイルを書き換えない
-TEST_F(GrepHwndTargetTest, ReplaceOnlySearches)
+/*!
+	Grep を始めてから文書のウィンドウが閉じられると、file open error の行に、開けなかった理由(ウィンドウのハンドルが無効)を付ける
+
+	偽のウィンドウは、GetHwndTitle() が送る MYWM_GETFILEINFO に答えた後に閉じる。
+	その後の行数の問い合わせ(SendMessageTimeout)が失敗し、理由は ERROR_INVALID_WINDOW_HANDLE になる。
+*/
+TEST_F(GrepHwndTargetTest, ClosedWindowIsFileOpenError)
+{
+	FakeEditWindow window(DocPath(), { L"HIT a\r\n" });
+	ASSERT_THAT(window.GetHwnd(), Ne(nullptr));
+	window.SetDestroyOnFileInfo();
+	const auto target = window.Target();
+
+	EXPECT_THAT(Grep(L"HIT", target, L"X"), Eq(0u));
+	EXPECT_THAT(window.GetHwnd(), IsNull());
+	const auto text = GetDocumentText();
+	EXPECT_THAT(Contains(text, grep::FormatFileOpenError(DocPath().c_str(), ERROR_INVALID_WINDOW_HANDLE)), IsTrue());
+	EXPECT_THAT(Contains(text, L"HWND handle error."), IsFalse());
+}
+
+//! 置換(-GREPR)は、:HWND: では受け付けない(Grep 置換ダイアログと同じ)。検索せず、文書と同じ名前のファイルも書き換えない
+TEST_F(GrepHwndTargetTest, ReplaceIsRejected)
 {
 	folder.AddFile(L"doc.txt", "HIT\r\n");
 	FakeEditWindow window(DocPath(), { L"HIT a\r\n", L"HIT b\r\n" });
 	ASSERT_THAT(window.GetHwnd(), Ne(nullptr));
 
 	const auto replace = LR"(-GREPR="REP")";
-	EXPECT_THAT(Grep(L"HIT", window.Target(), L"XH", replace), Eq(2u));
+	EXPECT_THAT(Grep(L"HIT", window.Target(), L"X", replace), Eq(0u));
+	const auto text = GetDocumentText();
+	EXPECT_THAT(Contains(text, LS(STR_DLGGREP_THISDOC_ERROR)), IsTrue());
+	EXPECT_THAT(Contains(text, L"HIT a"), IsFalse());
+	const std::wstring replaceCount = LS(STR_GREP_REPLACE_COUNT);	// "%d 個を置換しました。\r\n"
+	EXPECT_THAT(Contains(text, replaceCount.substr(replaceCount.find(L"%d") + 2)), IsFalse());
 	EXPECT_THAT(folder.ReadFile(L"doc.txt"), StrEq("HIT\r\n"));
 	EXPECT_THAT(folder.Exists(L"doc.txt.skrold"), IsFalse());
 }
@@ -2052,6 +2875,43 @@ TEST_F(GrepHwndTargetTest, ClosedWindow)
 
 	EXPECT_THAT(Grep(L"HIT", target, L"X"), Eq(0u));
 	EXPECT_THAT(Contains(GetDocumentText(), L"HWND handle error."), IsTrue());
+}
+
+// ---------------------------------------------------------------------------
+// ほかのウィンドウで開いているファイルの置換
+// ---------------------------------------------------------------------------
+
+//! 未保存の変更があるファイルは置換せず、結果に理由を出す。ほかのファイルは置換する(O の有無によらない)
+TEST_F(GrepReplaceDetailTest, ModifiedInOtherWindowIsNotReplaced)
+{
+	folder.AddFile(L"a.txt", "HIT HIT\r\n");
+	FakeEditWindow window(LongPath(folder.Path() / L"a.txt"), { L"HIT HIT\r\n" });
+	ASSERT_THAT(window.GetHwnd(), Ne(nullptr));
+	window.SetModified();
+	window.AddToEditNodes(1);
+	for (const auto opt : { L"X", L"XO" }) {
+		SCOPED_TRACE(opt);
+		ResetDocument();
+		folder.AddFile(L"b.txt", "HIT\r\n");
+		EXPECT_THAT(Grep(L"HIT", L"*.txt", opt, LR"(-GREPR="REP")"), Eq(1u));	// 飛ばしたファイルは数えない
+		EXPECT_THAT(Contains(GetDocumentText(), std::wstring(LS(STR_GREP_REP_ERR_MODIFIED)) + L"["), IsTrue());
+		EXPECT_THAT(folder.ReadFile(L"a.txt"), Eq("HIT HIT\r\n"));
+		EXPECT_THAT(folder.Exists(L"a.txt.skrnew"), IsFalse());
+		EXPECT_THAT(folder.Exists(L"a.txt.skrold"), IsFalse());
+		EXPECT_THAT(folder.ReadFile(L"b.txt"), Eq("REP\r\n"));
+	}
+}
+
+//! 開いていても、未保存の変更が無いファイルは置換する
+TEST_F(GrepReplaceDetailTest, OpenedWithoutChangesIsReplaced)
+{
+	folder.AddFile(L"a.txt", "HIT\r\n");
+	FakeEditWindow window(LongPath(folder.Path() / L"a.txt"), { L"HIT\r\n" });
+	ASSERT_THAT(window.GetHwnd(), Ne(nullptr));
+	window.AddToEditNodes(1);
+	EXPECT_THAT(Grep(L"HIT", L"a.txt", L"X", LR"(-GREPR="REP")"), Eq(1u));
+	EXPECT_THAT(Contains(GetDocumentText(), LS(STR_GREP_REP_ERR_MODIFIED)), IsFalse());
+	EXPECT_THAT(folder.ReadFile(L"a.txt"), Eq("REP\r\n"));
 }
 
 // ---------------------------------------------------------------------------
@@ -2193,6 +3053,25 @@ TEST_F(GrepProgressTest, CancelInsideFile)
 	EXPECT_THAT(Contains(GetDocumentText(), LS(STR_GREP_SUSPENDED)), IsTrue());
 }
 
+/*!
+	編集中のテキスト(:HWND:)の Grep を途中(32 行目)で中断すると、その前の 31 行の数を返し、件数の行にも出す
+
+	:HWND: は DoGrepFiles() を通らないので、中断の確認の 1 回目はファイルを開いた後、2 回目は 32 行目になる。
+*/
+TEST_F(GrepProgressTest, CancelHwndTargetReturnsFoundCount)
+{
+	const std::vector<std::wstring> lines(64, L"HIT\r\n");
+	FakeEditWindow window((folder.Path() / L"doc.txt").native(), lines);
+	ASSERT_THAT(window.GetHwnd(), Ne(nullptr));
+
+	FakeGrepProgress progress(2);
+	EXPECT_THAT(GrepWith(progress, L"HIT", window.Target(), L"X"), Eq(31u));
+	const auto text = GetDocumentText();
+	EXPECT_THAT(Contains(text, LS(STR_GREP_SUSPENDED)), IsTrue());
+	EXPECT_THAT(Contains(text, MatchCountText(31)), IsTrue());
+	EXPECT_THAT(progress.checkCount, Eq(2));
+}
+
 //! サブフォルダーに入る前に中断すると、サブフォルダーは探さない
 TEST_F(GrepProgressTest, CancelBeforeSubFolder)
 {
@@ -2209,19 +3088,155 @@ TEST_F(GrepProgressTest, CancelReplaceKeepsFile)
 {
 	folder.AddFile(L"r.txt", "HIT\r\nHIT\r\n");
 	FakeGrepProgress progress(4);
-	GrepWith(progress, L"HIT", L"r.txt", L"X", LR"(-GREPR="REP")");	// 置換した数は DISABLED_CancelReplaceIsNotCounted で確かめる
+	GrepWith(progress, L"HIT", L"r.txt", L"X", LR"(-GREPR="REP")");	// 置換した数は CancelReplaceIsNotCounted で確かめる
 	EXPECT_THAT(folder.ReadFile(L"r.txt"), StrEq("HIT\r\nHIT\r\n"));
 	EXPECT_THAT(folder.Exists(L"r.txt.skrnew"), IsFalse());
 	EXPECT_THAT(Contains(GetDocumentText(), LS(STR_GREP_SUSPENDED)), IsTrue());
 }
 
 /*!
+	@brief 置換の書き出しが始まった後に、1 回だけ action を呼ぶ
+
+	Grep 置換は 1 行ごとに、それまでに置換した数を SetHitCount() で表示する。
+	1 行目に一致があれば、2 行目を読んだときには .skrnew ができているので、書き出しの途中の失敗を起こすのに使う。
+*/
+class ReplaceStartedProgress : public FakeGrepProgress {
+public:
+	explicit ReplaceStartedProgress(std::function<void()> action)
+		: m_action(std::move(action))
+	{
+	}
+
+	void SetHitCount(int nHitCount) override
+	{
+		FakeGrepProgress::SetHitCount(nHitCount);
+		if (0 < nHitCount && m_action) {
+			std::exchange(m_action, nullptr)();
+		}
+	}
+
+private:
+	std::function<void()> m_action;	//!< まだ呼んでいない処理
+};
+
+/*!
+	置換: .skrnew への書き込みに失敗すると、結果にメッセージを出し、元のファイルは変わらない
+
+	書き出しが始まった後に、別のハンドルで .skrnew の中身の範囲をロックし、書き込みだけを失敗させる。
+	短いファイルは閉じる前の書き出しで、長いファイルは書いている途中で失敗する。
+	置換した数には数えず、.skrnew も残さない。
+*/
+TEST_F(GrepProgressTest, ReplaceWriteError)
+{
+	for (const size_t length : { size_t{ 0 }, size_t{ 100000 } }) {
+		SCOPED_TRACE(length);
+		ResetDocument();
+		const std::string original = "HIT\r\n" + std::string(length, 'x') + "\r\n";
+		folder.AddFile(L"w.txt", original);
+		const auto path = folder.Path() / L"w.txt.skrnew";
+		HANDLE hLocked = INVALID_HANDLE_VALUE;
+		BOOL locked = FALSE;
+		ReplaceStartedProgress progress([&path, &hLocked, &locked] {
+			hLocked = ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+			OVERLAPPED overlapped{};
+			locked = ::LockFileEx(hLocked, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, MAXDWORD, 0, &overlapped);
+		});
+		const DWORD hitCount = GrepWith(progress, L"HIT", L"w.txt", L"X", LR"(-GREPR="REP")");
+		if (hLocked != INVALID_HANDLE_VALUE) {
+			::CloseHandle(hLocked);	// ロックも外れる
+		}
+
+		EXPECT_THAT(locked, Ne(FALSE));	// 前提
+		EXPECT_THAT(hitCount, Eq(0u));
+		EXPECT_THAT(Contains(GetDocumentText(), ResourcePrefix(STR_GREP_ERR_FILEWRITE)), IsTrue());
+		EXPECT_THAT(folder.ReadFile(L"w.txt") == original, IsTrue());	// 失敗したときに長い内容を出さないよう、比べた結果だけを見る
+		EXPECT_THAT(folder.Exists(L"w.txt.skrnew"), IsFalse());
+	}
+}
+
+/*!
+	置換: 書き出した .skrnew で元のファイルを置き換えられないと、結果にメッセージを出し、元のファイルは変わらない(O の有無によらない)
+
+	書き出しが始まった後に、.skrnew を、読み書きは共有し、削除(名前の変更)は共有せずに開く。
+	開かれている間は消すこともできないので、.skrnew は残る。
+*/
+TEST_F(GrepProgressTest, ReplaceNewFileLocked)
+{
+	for (const auto opt : { L"X", L"XO" }) {
+		SCOPED_TRACE(opt);
+		ResetDocument();
+		folder.AddFile(L"a.txt", "HIT\r\nnone\r\n");
+		const auto path = folder.Path() / L"a.txt.skrnew";
+		HANDLE hLocked = INVALID_HANDLE_VALUE;
+		ReplaceStartedProgress progress([&path, &hLocked] {
+			hLocked = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+		});
+		EXPECT_THAT(GrepWith(progress, L"HIT", L"a.txt", opt, LR"(-GREPR="REP")"), Eq(0u));
+		EXPECT_THAT(hLocked, Ne(INVALID_HANDLE_VALUE));	// 前提
+		if (hLocked != INVALID_HANDLE_VALUE) {
+			::CloseHandle(hLocked);
+		}
+
+		const auto text = GetDocumentText();
+		EXPECT_THAT(Contains(text, ResourcePrefix(STR_GREP_REP_ERR_REPLACE)), IsTrue());
+		EXPECT_THAT(Contains(text, L"\\a.txt]"), IsTrue());	// 置き換えられなかったのは元のファイル
+		EXPECT_THAT(folder.ReadFile(L"a.txt"), Eq("HIT\r\nnone\r\n"));
+		EXPECT_THAT(folder.Exists(L"a.txt.skrold"), IsFalse());
+		EXPECT_THAT(folder.ReadFile(L"a.txt.skrnew"), Eq("REP\r\nnone\r\n"));
+		std::filesystem::remove(path);	// 残っていると、次の置換が始まらない
+	}
+}
+
+/*!
+	置換: 置き換えの途中で元の名前のファイルが無くなったときは、置換後の内容の .skrnew を残す
+
+	API のエラーの 2 つ(O 無し: 元のファイルが消えた、O あり: 元のファイルがバックアップの名前になった)を、モックで起こす。
+*/
+TEST_F(GrepProgressTest, ReplaceKeepsNewFileWhenOriginalIsGone)
+{
+	for (const auto opt : { L"X", L"XO" }) {
+		SCOPED_TRACE(opt);
+		ResetDocument();
+		folder.AddFile(L"a.txt", "HIT\r\nnone\r\n");
+		// 書き出しが始まった後に差し替える(ライブラリの読み込みなどには本物を使わせる)
+		ReplaceStartedProgress progress([] {
+			Kernel32::setInstance<MockKernel32>();
+			auto& kernel32 = static_cast<MockKernel32&>(*Kernel32::getInstance());
+			EXPECT_CALL(kernel32, GetModuleFileNameW(_, _, _)).WillRepeatedly(::testing::DoDefault());
+			EXPECT_CALL(kernel32, FindResourceG(_, _, _)).WillRepeatedly(::testing::DoDefault());
+			EXPECT_CALL(kernel32, LoadResource(_, _)).WillRepeatedly(::testing::DoDefault());
+			EXPECT_CALL(kernel32, SizeofResource(_, _)).WillRepeatedly(::testing::DoDefault());
+			EXPECT_CALL(kernel32, LockResource(_)).WillRepeatedly(::testing::DoDefault());
+			EXPECT_CALL(kernel32, ReplaceFileW(_, _, _, _, _, _))
+				.WillOnce([](LPCWSTR lpReplaced, LPCWSTR, LPCWSTR lpBackup, DWORD, LPVOID, LPVOID) -> BOOL {
+					if (lpBackup) {
+						::MoveFileExW(lpReplaced, lpBackup, MOVEFILE_REPLACE_EXISTING);
+						::SetLastError(ERROR_UNABLE_TO_MOVE_REPLACEMENT_2);
+					} else {
+						::DeleteFileW(lpReplaced);
+						::SetLastError(ERROR_UNABLE_TO_MOVE_REPLACEMENT);
+					}
+					return FALSE;
+				});
+		});
+		const DWORD hitCount = GrepWith(progress, L"HIT", L"a.txt", opt, LR"(-GREPR="REP")");
+		Kernel32::resetInstance();
+
+		EXPECT_THAT(hitCount, Eq(0u));
+		EXPECT_THAT(Contains(GetDocumentText(), ResourcePrefix(STR_GREP_REP_ERR_REPLACE)), IsTrue());
+		EXPECT_THAT(folder.Exists(L"a.txt"), IsFalse());
+		EXPECT_THAT(folder.ReadFile(L"a.txt.skrnew"), Eq("REP\r\nnone\r\n"));
+		EXPECT_THAT(folder.Exists(L"a.txt.skrold"), Eq(std::wstring_view(opt) == L"XO"));
+		std::filesystem::remove(folder.Path() / L"a.txt.skrnew");	// 残っていると、次の置換が始まらない
+	}
+}
+
+/*!
 	Grep 置換をファイルの途中で中断したファイルは、書き換えないので、置換した数に数えない
 
-	置換に失敗したファイルを数えない(DISABLED_FailedReplaceIsNotCounted)のと同じ考え方。
-	今は中断までの 1 件を数えるので DISABLED_ にしている(#2887 の 3)。
+	置換に失敗したファイルを数えない(FailedReplaceIsNotCounted)のと同じ考え方。
 */
-TEST_F(GrepProgressTest, DISABLED_CancelReplaceIsNotCounted)
+TEST_F(GrepProgressTest, CancelReplaceIsNotCounted)
 {
 	folder.AddFile(L"r.txt", "HIT\r\nHIT\r\n");
 	FakeGrepProgress progress(4);
@@ -2250,6 +3265,18 @@ TEST_F(GrepProgressTest, ShowsProgressInsideFile)
 	EXPECT_THAT(progress.hitCounts, ::testing::ElementsAre(31, 63));
 	EXPECT_THAT(progress.fileNames, ::testing::ElementsAre(StrEq(L"many.txt"), StrEq(L"many.txt"), StrEq(L"many.txt"), StrEq(L" ")));
 	EXPECT_THAT(progress.folders, ::testing::SizeIs(2));
+}
+
+//! Grep 置換でも、ファイルの途中では、ファイル名・ヒット数・フォルダーを表示する(Grep 置換は 1 行ごと。ヒット数はその行を置換する前の数)
+TEST_F(GrepProgressTest, ShowsProgressInsideReplace)
+{
+	AddLinesFile(L"r.txt", 3);
+	FakeGrepProgress progress;
+	EXPECT_THAT(GrepWith(progress, L"HIT", L"r.txt", L"X", LR"(-GREPR="REP")"), Eq(3u));
+	EXPECT_THAT(progress.hitCounts, ::testing::ElementsAre(0, 1, 2));
+	EXPECT_THAT(progress.fileNames, ::testing::ElementsAre(StrEq(L"r.txt"), StrEq(L"r.txt"), StrEq(L"r.txt"), StrEq(L"r.txt"), StrEq(L" ")));
+	EXPECT_THAT(progress.folders, ::testing::SizeIs(3));
+	EXPECT_THAT(folder.ReadFile(L"r.txt"), StrEq("REP\r\nREP\r\nREP\r\n"));
 }
 
 //! 5MB を超えるファイルでは、読んだ割合をファイル名に付けて表示する(Grep・Grep 置換とも)
@@ -2463,6 +3490,37 @@ TEST_F(GrepOutputTargetTest, HwndErrorToTarget)
 }
 
 /*!
+	編集中のテキストの検索(:HWND:)で、対象が自分のウィンドウなら、自分の文書の今の行数を上限にする(#1936)
+
+	結果のウィンドウで「編集中のテキストから検索」をすると、対象と出力先が同じ文書になる。
+	DoGrep() は見出しを足す前にこの行数を取り、足した見出し・結果を検索しない。
+*/
+TEST(GrepTargetLineCountTest, SelfWindowReturnsDocLineCount)
+{
+	CDocLineMgr cDocLineMgr;
+	cDocLineMgr.AddNewLine();
+	cDocLineMgr.AddNewLine();
+	const auto hWndSelf = ::GetDesktopWindow();
+	EXPECT_THAT(grep::GetTargetLineCount(hWndSelf, hWndSelf, cDocLineMgr), ::testing::Optional(Eq(2)));
+}
+
+//! 対象がほかのウィンドウなら上限を付けない(今の行数まで読む)
+TEST(GrepTargetLineCountTest, OtherWindowReturnsEmpty)
+{
+	CDocLineMgr cDocLineMgr;
+	cDocLineMgr.AddNewLine();
+	EXPECT_THAT(grep::GetTargetLineCount(::GetDesktopWindow(), nullptr, cDocLineMgr), Eq(std::nullopt));
+}
+
+//! ファイルを検索するとき(対象のウィンドウが無い)は、自分のウィンドウが無くても上限を付けない
+TEST(GrepTargetLineCountTest, NoTargetReturnsEmpty)
+{
+	CDocLineMgr cDocLineMgr;
+	cDocLineMgr.AddNewLine();
+	EXPECT_THAT(grep::GetTargetLineCount(nullptr, nullptr, cDocLineMgr), Eq(std::nullopt));
+}
+
+/*!
 	出力先が例外を投げて DoGrep() から抜けても、Grep 実行中のフラグ・元に戻すを記録しないフラグ・操作ブロック・表示処理の ON/OFF を戻す
 
 	見出しの次に足すとき(表示処理の ON/OFF を切り替えた後)に投げる。
@@ -2493,6 +3551,23 @@ TEST_F(GrepOutputTargetTest, ExceptionFromTargetRestoresState)
 	EXPECT_THAT(view.m_bDoing_UndoRedo, IsFalse());
 	EXPECT_THAT(view.GetCommander().GetOpeBlk(), IsNull());
 	EXPECT_THAT(view.GetDrawSwitch(), Eq(bDrawSwitchBefore));
+}
+
+//! Grep の途中に打った文字は、結果の文書に入らない(#2884)
+TEST_F(GrepOutputTargetTest, TypingDuringGrepIsIgnored)
+{
+	AddBasicFiles();
+	auto& view = pcEditWnd->GetActiveView();
+	FakeGrepOutput output;
+	output.onAppend = [&view](size_t count) {
+		if (count == 0) {
+			view.GetCommander().HandleCommand(F_WCHAR, true, L'Z', 0, 0, 0);
+		}
+	};
+
+	EXPECT_THAT(GrepTo(output, ParseGrepCommandLine(Args(L"HIT", L"*.txt", L"X"))), Eq(3u));
+
+	EXPECT_THAT(GetDocumentText(), ::testing::IsEmpty());
 }
 
 /*!

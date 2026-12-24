@@ -52,8 +52,8 @@ void CMainToolBar::ProcSearchBox( MSG *msg )
 				//検索ボックスを更新	// 2010/6/6 Uchi
 				AcceptSharedSearchKey();
 
-				//::SetFocus( m_hWnd );	//先にフォーカスを移動しておかないとキャレットが消える
-				m_pOwner->GetActiveView().SetFocus();
+				//先にフォーカスを移動しておかないとキャレットが消える
+				SetFocus(GetActiveView().GetHwnd());
 
 				// 検索開始時のカーソル位置登録条件を変更 02/07/28 ai start
 				m_pOwner->GetActiveView().m_ptSrchStartPos_PHY = m_pOwner->GetActiveView().GetCaret().GetCaretLogicPos();
@@ -535,17 +535,18 @@ void CMainToolBar::AcceptSharedSearchKey()
 		while (ApiWrap::Combo_GetCount(m_hwndSearchBox) > 0) {
 			ApiWrap::Combo_DeleteString(m_hwndSearchBox, 0);
 		}
-		int nSize = GetDllShareData().m_sSearchKeywords.m_aSearchKeys.size();
+		const CRecentSearch searchKeys{};
+		const auto nSize = searchKeys.GetItemCount();
 		for( i = 0; i < nSize; i++ )
 		{
-			ApiWrap::Combo_AddString( m_hwndSearchBox, GetDllShareData().m_sSearchKeywords.m_aSearchKeys[i] );
+			ApiWrap::Combo_AddString( m_hwndSearchBox, searchKeys.GetItemText(i) );
 		}
 		const wchar_t* pszText;
 		if( (GetDllShareData().m_Common.m_sSearch.m_bInheritKeyOtherView
 			&& m_pOwner->GetActiveView().m_nCurSearchKeySequence < GetDllShareData().m_Common.m_sSearch.m_nSearchKeySequence)
 				|| 0 == m_pOwner->GetActiveView().m_strCurSearchKey.size() ){
 			if( 0 < nSize ){
-				pszText = GetDllShareData().m_sSearchKeywords.m_aSearchKeys[0];
+				pszText = CRecentSearch().GetItemText(0);
 			}else{
 				pszText = L"";
 			}

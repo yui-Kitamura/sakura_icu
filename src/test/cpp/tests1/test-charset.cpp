@@ -10,10 +10,16 @@
 #include <atomic>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include "charset/charset.h"
 #include "charset/CCodePage.h"
+#include "charset/CCesu8.h"
+#include "charset/CUnicode.h"
+#include "charset/CUnicodeBe.h"
+#include "charset/CUtf32.h"
+#include "charset/CUtf8.h"
 
 //! テストで使う文字コードの一覧。いずれも msCodeSet に登録されている
 constexpr std::array codes = {
@@ -109,6 +115,33 @@ TEST(CCodeTypeName, BracketFromMultipleThreads_NotCorrupted)
 }
 
 /*!
+	@brief UTF-32 は文字コードの一覧に登録がなく、BOM の有無は変換を行って調べる。BOM があること
+
+	@note CCodePage(Windows のコードページ変換)は UTF-32 の変換ができないので、
+		  CCodeFactory が選ぶ変換で BOM を調べていないと、BOM なしと判定されてしまう。
+*/
+TEST(CCodeTypeName, UseBomForUtf32)
+{
+	EXPECT_THAT(CCodeTypeName(CODE_UTF32LE).UseBom(), testing::IsTrue());
+	EXPECT_THAT(CCodeTypeName(CODE_UTF32BE).UseBom(), testing::IsTrue());
+}
+
+/*!
+	@brief Unicode 系の変換クラスが CUnicode の下にあること
+*/
+TEST(CCodeBase, UnicodeClassesDeriveFromCUnicode)
+{
+	EXPECT_THAT((std::is_same_v<CUtf16Le, CUnicode>), testing::IsTrue());
+	EXPECT_THAT((std::is_base_of_v<CUnicode, CUnicodeBe>), testing::IsTrue());
+	EXPECT_THAT((std::is_base_of_v<CUnicode, CUtf8>), testing::IsTrue());
+	EXPECT_THAT((std::is_base_of_v<CUtf8, CCesu8>), testing::IsTrue());
+	EXPECT_THAT((std::is_base_of_v<CUnicode, CUtf32Le>), testing::IsTrue());
+	EXPECT_THAT((std::is_base_of_v<CUnicode, CUtf32Be>), testing::IsTrue());
+	EXPECT_THAT((std::is_base_of_v<CUtf32, CUtf32Le>), testing::IsTrue());
+	EXPECT_THAT((std::is_base_of_v<CUtf32, CUtf32Be>), testing::IsTrue());
+}
+
+/*!
 	@brief 登録済みの文字コードでは CCodeTypeName::Bracket() と同じ表記が返ること
 */
 TEST(CCodePage, GetNameBracketReturnsBracketForKnownCode)
@@ -150,4 +183,13 @@ TEST(CCodePage, GetNameBracketWritesToBuffer)
 TEST(CCodePage, GetNameBracketThrowsForEmptyBuffer)
 {
 	EXPECT_THROW(CCodePage::GetNameBracket(std::span<WCHAR>(), CODE_EUC), std::invalid_argument);
+}
+
+/*!
+	@brief UTF-16 のコードページ番号は、1200 を LE、1201 を BE とすること
+*/
+TEST(CCodePage, GetEncodingTraitForUtf16CodePage)
+{
+	EXPECT_THAT(CCodePage::GetEncodingTrait(1200), Eq(ENCODING_TRAIT_UTF16LE));
+	EXPECT_THAT(CCodePage::GetEncodingTrait(1201), Eq(ENCODING_TRAIT_UTF16BE));
 }

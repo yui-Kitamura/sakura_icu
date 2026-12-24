@@ -94,6 +94,8 @@ MacroFuncInfo CSMacroMgr::m_MacroFuncInfoCommandArr[] =
 	{F_CUT_LINE,			L"CutLine",				{VT_EMPTY, VT_EMPTY, VT_EMPTY, VT_EMPTY},	VT_EMPTY,	nullptr}, //行切り取り(折り返し単位)
 	{F_DELETE_LINE,			L"DeleteLine",			{VT_EMPTY, VT_EMPTY, VT_EMPTY, VT_EMPTY},	VT_EMPTY,	nullptr}, //行削除(折り返し単位)
 	{F_DUPLICATELINE,		L"DuplicateLine",			{VT_EMPTY, VT_EMPTY, VT_EMPTY, VT_EMPTY},	VT_EMPTY,	nullptr}, //行の二重化(折り返し単位)
+	{F_MOVELINE_UP,			L"MoveLineUp",			{VT_EMPTY, VT_EMPTY, VT_EMPTY, VT_EMPTY},	VT_EMPTY,	nullptr}, //行を上へ移動(改行単位)
+	{F_MOVELINE_DOWN,		L"MoveLineDown",			{VT_EMPTY, VT_EMPTY, VT_EMPTY, VT_EMPTY},	VT_EMPTY,	nullptr}, //行を下へ移動(改行単位)
 	{F_INDENT_TAB,			L"IndentTab",				{VT_EMPTY, VT_EMPTY, VT_EMPTY, VT_EMPTY},	VT_EMPTY,	nullptr}, //TABインデント
 	{F_UNINDENT_TAB,		L"UnindentTab",			{VT_EMPTY, VT_EMPTY, VT_EMPTY, VT_EMPTY},	VT_EMPTY,	nullptr}, //逆TABインデント
 	{F_INDENT_SPACE,		L"IndentSpace",			{VT_EMPTY, VT_EMPTY, VT_EMPTY, VT_EMPTY},	VT_EMPTY,	nullptr}, //SPACEインデント
@@ -861,7 +863,7 @@ WCHAR* CSMacroMgr::GetFuncInfoByID(
 	@date 2002.06.16 genta ループ内の文字列コピーを排除
 */
 EFunctionCode CSMacroMgr::GetFuncInfoByName(
-	[[maybe_unused]] HINSTANCE		hInstance,				//!< [in]  リソース取得のためのInstance Handle
+	HINSTANCE		hInstance [[maybe_unused]],				//!< [in]  リソース取得のためのInstance Handle
 	const WCHAR*	pszFuncName,			//!< [in]  関数名
 	WCHAR*			pszFuncNameJapanese		//!< [out] 機能名日本語．この先には256バイトのメモリが必要．
 )
@@ -960,6 +962,8 @@ BOOL CSMacroMgr::CanFuncIsKeyMacro( int nFuncID )
 	case F_CUT_LINE					://行切り取り(折り返し単位)
 	case F_DELETE_LINE				://行削除(折り返し単位)
 	case F_DUPLICATELINE			://行の二重化(折り返し単位)
+	case F_MOVELINE_UP				://行を上へ移動(改行単位)
+	case F_MOVELINE_DOWN			://行を下へ移動(改行単位)
 	case F_INDENT_TAB				://TABインデント
 	case F_UNINDENT_TAB				://逆TABインデント
 	case F_INDENT_SPACE				://SPACEインデント
@@ -1112,6 +1116,7 @@ BOOL CSMacroMgr::CanFuncIsKeyMacro( int nFuncID )
 	case F_SEARCH_CLEARMARK			://検索マークのクリア
 	case F_JUMP_SRCHSTARTPOS		://検索開始位置へ戻る		// 02/06/26 ai
 	case F_GREP						://Grep
+	case F_GREP_REPLACE				://Grep置換
 //	case F_JUMP_DIALOG				://指定行ヘジャンプ
 	case F_JUMP						://指定行へジャンプ @@@ 2002.2.2 YAZAKI
 //	case F_OUTLINE					://アウトライン解析

@@ -12,15 +12,16 @@
 	Copyright (C) 2005, genta
 	Copyright (C) 2007, ryoji
 	Copyright (C) 2010, ryoji
-	Copyright (C) 2018-2022, Sakura Editor Organization
+	Copyright (C) 2018-2026, Sakura Editor Organization
 
 	This source code is designed for sakura editor.
 	Please contact the copyright holders to use this code for other purpose.
 */
 
 #include "StdAfx.h"
-#include "CViewCommander.h"
-#include "CViewCommander_inline.h"
+#include "cmd/CViewCommander.h"
+#include "cmd/CViewCommander_inline.h"
+
 #include "view/colors/CColorStrategy.h"
 #include "view/colors/CColor_Found.h"
 #include "uiparts/CWaitCursor.h"
@@ -28,243 +29,271 @@
 #include "apiwrap/CommonControl.h"
 #include "_os/CClipboard.h"
 
-/** 切り取り(選択範囲をクリップボードにコピーして削除)
+#include <system_error>
 
-	@date 2007.11.18 ryoji 「選択なしでコピーを可能にする」オプション処理追加
-*/
-void CViewCommander::Command_CUT( void )
+/*!
+ * @brief 切り取り(選択範囲をクリップボードにコピーして削除)
+ *
+ * @date 2007/11/18 ryoji 「選択なしでコピーを可能にする」オプション処理追加
+ */
+void CViewCommander::Command_CUT(LPARAM option)
 {
-	if( m_pCommanderView->GetSelectionInfo().IsMouseSelecting() ){	/* マウスによる範囲選択中 */
-		ErrorBeep();
-		return;
-	}
+	// モード解釈のため enum を使う
+	using enum ECopyAndPasteMode;
 
-	bool	bBeginBoxSelect;
+	// オプション指定をフラグに変換
+	const auto mode = static_cast<ECopyAndPasteMode>(option);
+
+	// 編集設定を参照する
+	const auto& sEdit = GetDllShareData().m_Common.m_sEdit;
+
+	// この例外が出る場合、使い方が誤っているので、呼出元を修正すること。
+	if (GetSelectionInfo().IsMouseSelecting()) throw std::system_error(std::make_error_code(std::errc::not_supported), "Mouse Selecting.");
+
 	/* 範囲選択がされていない */
-	if( !m_pCommanderView->GetSelectionInfo().IsTextSelected() ){
+	if (const auto isTextSelected = GetSelectionInfo().IsTextSelected();
+		!isTextSelected)
+	{
 		/* 非選択時は、カーソル行を切り取り */
-		if( !GetDllShareData().m_Common.m_sEdit.m_bEnableNoSelectCopy ){	// 2007.11.18 ryoji
+		if (!sEdit.m_bEnableNoSelectCopy) {
 			return;	// 何もしない（音も鳴らさない）
 		}
+
 		//行切り取り(折り返し単位)
 		Command_CUT_LINE();
+
 		return;
-	}
-	if( m_pCommanderView->GetSelectionInfo().IsBoxSelecting() ){
-		bBeginBoxSelect = true;
-	}else{
-		bBeginBoxSelect = false;
 	}
 
-	/* 選択範囲のデータを取得 */
-	/* 正常時はTRUE,範囲未選択の場合はFALSEを返す */
-	std::wstring wstr;
-	if( !m_pCommanderView->GetSelectedData( &wstr, FALSE, nullptr, FALSE, GetDllShareData().m_Common.m_sEdit.m_bAddCRLFWhenCopy ) ){
-		ErrorBeep();
-		return;
+	// 「コピーしたら選択解除」を無効にしてCopyを呼び出す
+	if (const auto altMode = (mode & ~EnableCopyAndDisablSelection) | DisableCopyAndDisablSelection;
+		Command_COPY(LPARAM(altMode)))
+	{
+		// 選択エリアを削除
+		Command_DELETE();
 	}
-	/* クリップボードにデータを設定 */
-	if( !m_pCommanderView->MySetClipboardData(wstr.data(), wstr.size(), bBeginBoxSelect ) ){
-		ErrorBeep();
-		return;
-	}
-	wstr = std::wstring();
 
-	/* カーソル位置または選択エリアを削除 */
-	m_pCommanderView->DeleteData( true );
 	return;
 }
 
-/**	選択範囲をクリップボードにコピー
-
-	@date 2007.11.18 ryoji 「選択なしでコピーを可能にする」オプション処理追加
-*/
-void CViewCommander::Command_COPY(
-	bool		bIgnoreLockAndDisable,	//!< [in] 選択範囲を解除するか？
-	bool		bAddCRLFWhenCopy,		//!< [in] 折り返し位置に改行コードを挿入するか？
-	EEolType	neweol					//!< [in] コピーするときのEOL。
+/*!
+ * @brief 選択範囲をクリップボードにコピー
+ *
+ * @param[in] option コピー時のオプション
+ *
+ * @li 0x04 ラインモード貼り付けを有効にする
+ * @li 0x08 ラインモード貼り付けを無効にする
+ * @li 0x40 折り返し行に改行を付けてコピーを有効にする
+ * @li 0x80 折り返し行に改行を付けてコピーを無効にする
+ * @li 0x100 コピーしたら選択解除を有効にする
+ * @li 0x200 コピーしたら選択解除を無効にする
+ *
+ * @retval true  コピー成功
+ * @retval false コピー失敗
+ *
+ * @date 2007.11.18 ryoji 「選択なしでコピーを可能にする」オプション処理追加
+ */
+bool CViewCommander::Command_COPY(
+	LPARAM option,
+	std::optional<EEolType> optNewEol	//!< [in] コピーするときのEOL。
 )
 {
-	bool		bBeginBoxSelect = false;
+	// モード解釈のため enum を使う
+	using enum ECopyAndPasteMode;
+
+	// オプション指定をフラグに変換
+	const auto mode = static_cast<ECopyAndPasteMode>(option);
+
+	// 編集設定を参照する
+	const auto& sEdit = GetDllShareData().m_Common.m_sEdit;
+
+	// 折り返し行に改行を付けてコピーのモードを解釈する
+	// 引数で有効指定、または、設定が有効かつ無効指定されていない
+	const auto bAddCRLFWhenCopy =
+		(mode & EnableAddCRLFWhenCopy) == EnableAddCRLFWhenCopy ||
+		sEdit.m_bAddCRLFWhenCopy && (mode & DisableAddCRLFWhenCopy) != DisableAddCRLFWhenCopy;
+
+	// コピーしたら選択解除のモードを解釈する
+	const auto bCopyAndDisablSelection =
+		(mode & EnableCopyAndDisablSelection) == EnableCopyAndDisablSelection ||
+		sEdit.m_bCopyAndDisablSelection && (mode & DisableCopyAndDisablSelection) != DisableCopyAndDisablSelection;
+
+	// ラインモード貼り付けのモードを解釈する
+	const auto bLineSelectOption =
+		(mode & EnableLineModePaste) == EnableLineModePaste ||
+		sEdit.m_bEnableLineModePaste && (mode & DisableLineModePaste) != DisableLineModePaste;
+
+	const auto neweol = optNewEol.value_or(GetDocEditor().GetNewLineCode().GetType());
+
+	const auto isTextSelected = GetSelectionInfo().IsTextSelected();
 
 	/* クリップボードに入れるべきテキストデータを、cmemBufに格納する */
-	if( !m_pCommanderView->GetSelectionInfo().IsTextSelected() ){
-		/* 非選択時は、カーソル行をコピーする */
-		if( !GetDllShareData().m_Common.m_sEdit.m_bEnableNoSelectCopy ){	// 2007.11.18 ryoji
-			return;	// 何もしない（音も鳴らさない）
-		}
-		m_pCommanderView->CopyCurLine(
-			bAddCRLFWhenCopy,
-			neweol,
-			GetDllShareData().m_Common.m_sEdit.m_bEnableLineModePaste
-		);
-	}
-	else{
+	if (isTextSelected)
+	{
 		/* テキストが選択されているときは、選択範囲のデータを取得 */
 
 		std::wstring wstr;
-		if( m_pCommanderView->GetSelectionInfo().IsBoxSelecting() ){
-			bBeginBoxSelect = TRUE;
-		}
+		const auto bBeginBoxSelect = GetSelectionInfo().IsBoxSelecting();
+
 		/* 選択範囲のデータを取得 */
-		/* 正常時はTRUE,範囲未選択の場合はFALSEを返す */
 		if( !m_pCommanderView->GetSelectedData( &wstr, FALSE, nullptr, FALSE, bAddCRLFWhenCopy, neweol ) ){
 			ErrorBeep();
-			return;
+			return false;
 		}
 
 		/* クリップボードにデータcmemBufの内容を設定 */
-		if( !m_pCommanderView->MySetClipboardData(wstr.data(), wstr.size(), bBeginBoxSelect, FALSE ) ){
+		if( !m_pCommanderView->MySetClipboardData(wstr, bBeginBoxSelect, FALSE ) ){
 			ErrorBeep();
-			return;
+			return false;
 		}
+	}
+	else {
+		if (!sEdit.m_bEnableNoSelectCopy ||
+			!bLineSelectOption)
+		{
+			return false;	// 何もしない（音も鳴らさない）
+		}
+
+		/* 非選択時は、カーソル行をコピーする */
+		m_pCommanderView->CopyCurLine(
+			bAddCRLFWhenCopy,
+			neweol,
+			bLineSelectOption
+		);
 	}
 
-	/* 選択範囲の後片付け */
-	if( !bIgnoreLockAndDisable ){
-		/* 選択状態のロック */
-		if( m_pCommanderView->GetSelectionInfo().m_bSelectingLock ){
-			m_pCommanderView->GetSelectionInfo().m_bSelectingLock = false;
-			m_pCommanderView->GetSelectionInfo().PrintSelectionInfoMsg();
-			if( !m_pCommanderView->GetSelectionInfo().IsTextSelected() ){
-				GetCaret().m_cUnderLine.CaretUnderLineON(true, false);
-			}
-		}
+	// コピーしたら選択解除
+	if (bCopyAndDisablSelection &&
+		isTextSelected)
+	{
+		/* 現在の選択範囲を非選択状態に戻す */
+		GetSelectionInfo().DisableSelectArea(true);
 	}
-	if( GetDllShareData().m_Common.m_sEdit.m_bCopyAndDisablSelection ){	/* コピーしたら選択解除 */
-		/* テキストが選択されているか */
-		if( m_pCommanderView->GetSelectionInfo().IsTextSelected() ){
-			/* 現在の選択範囲を非選択状態に戻す */
-			m_pCommanderView->GetSelectionInfo().DisableSelectArea( true );
-		}
-	}
-	return;
+
+	return true;
 }
 
-/** 貼り付け(クリップボードから貼り付け)
-	@param [in] option 貼り付け時のオプション
-	@li 0x01 改行コード変換有効
-	@li 0x02 改行コード変換無効
-	@li 0x04 ラインモード貼り付け有効
-	@li 0x08 ラインモード貼り付け無効
-	@li 0x10 矩形コピーは常に矩形貼り付け
-	@li 0x20 矩形コピーは常に通常貼り付け
-
-	@date 2007.10.04 ryoji MSDEVLineSelect形式の行コピー対応処理を追加（VS2003/2005のエディタと類似の挙動に）
-*/
+/*!
+ * @brief 貼り付け(クリップボードから貼り付け)
+ *
+ * @param [in] option 貼り付け時のオプション
+ *
+ * @li 0x01 改行コード変換を有効にする
+ * @li 0x02 改行コード変換を無効にする
+ * @li 0x04 ラインモード貼り付けを有効にする
+ * @li 0x08 ラインモード貼り付けを無効にする
+ * @li 0x10 矩形貼り付けを有効にする
+ * @li 0x20 矩形貼り付けを無効にする
+ *
+ * @date 2007.10.04 ryoji MSDEVLineSelect形式の行コピー対応処理を追加（VS2003/2005のエディタと類似の挙動に）
+ */
 void CViewCommander::Command_PASTE( int option )
 {
-	if( m_pCommanderView->GetSelectionInfo().IsMouseSelecting() ){	/* マウスによる範囲選択中 */
+	// この例外が出る場合、使い方が誤っているので、呼出元を修正すること。
+	if (GetSelectionInfo().IsMouseSelecting()) throw std::system_error(std::make_error_code(std::errc::not_supported), "Mouse Selecting.");
+
+	// モード解釈のため enum を使う
+	using enum ECopyAndPasteMode;
+
+	// オプション指定をフラグに変換
+	const auto mode = static_cast<ECopyAndPasteMode>(option);
+
+	// 編集設定を参照する
+	const auto& sEdit = GetDllShareData().m_Common.m_sEdit;
+
+	// 矩形貼り付けのモードを解釈する
+	// 引数で有効指定、または、設定が有効かつ無効指定されていない
+	const auto bAutoColumnPaste =
+		(mode & EnableColumnModePaste) == EnableColumnModePaste ||
+		sEdit.m_bAutoColumnPaste && (mode & DisableColumnModePaste) != DisableColumnModePaste;
+
+	// 改行コード変換のモードを解釈する
+	const auto bConvertEol =
+		(mode & EnableEolConversion) == EnableEolConversion ||
+		sEdit.m_bConvertEOLPaste && (mode & DisableEolConversion) != DisableEolConversion;
+
+	// ラインモード貼り付けのモードを解釈する
+	const auto bLineSelectOption =
+		(mode & EnableLineModePaste) == EnableLineModePaste||
+		sEdit.m_bEnableLineModePaste && (mode & DisableLineModePaste) != DisableLineModePaste;
+
+	CNativeW cmemClip;
+	auto bColumnSelect = false;
+	auto bLineSelect = false;
+
+	// クリップボードからデータを取得。
+	if (!m_pCommanderView->MyGetClipboardData(
+		cmemClip,
+		bAutoColumnPaste ? &bColumnSelect : nullptr,
+		bLineSelectOption ? &bLineSelect : nullptr
+	))
+	{
 		ErrorBeep();
 		return;
 	}
 
-	// クリップボードからデータを取得 -> clipData, bColumnSelect
-	std::wstring	clipData;
-	bool		bColumnSelect;
-	bool		bLineSelect = false;
-	bool		bLineSelectOption = 
-		((option & 0x04) == 0x04) ? true :
-		((option & 0x08) == 0x08) ? false :
-		GetDllShareData().m_Common.m_sEdit.m_bEnableLineModePaste;
-
-	if( !m_pCommanderView->MyGetClipboardData( clipData, &bColumnSelect, bLineSelectOption ? &bLineSelect: nullptr ) ){
-		ErrorBeep();
-		return;
-	}
+	auto clipData = std::wstring{ cmemClip.str() };
 
 	// クリップボードデータ取得 -> pszText, nTextLen
-	size_t nTextLen = clipData.size();
-	const wchar_t*	pszText = clipData.data();
+	auto nTextLen = clipData.size();
+	auto pszText = clipData.data();
 
-	bool bConvertEol = 
-		((option & 0x01) == 0x01) ? true :
-		((option & 0x02) == 0x02) ? false :
-		GetDllShareData().m_Common.m_sEdit.m_bConvertEOLPaste;
-
-	bool bAutoColumnPaste = 
-		((option & 0x10) == 0x10) ? true :
-		((option & 0x20) == 0x20) ? false :
-		GetDllShareData().m_Common.m_sEdit.m_bAutoColumnPaste != FALSE;
-
-	// 矩形コピーのテキストは常に矩形貼り付け
-	if( bAutoColumnPaste ){
-		// 矩形コピーのデータなら矩形貼り付け
-		if( bColumnSelect ){
-			if( m_pCommanderView->GetSelectionInfo().IsMouseSelecting() ){
-				ErrorBeep();
-				return;
-			}
-			if( !GetDllShareData().m_Common.m_sView.m_bFontIs_FIXED_PITCH ){
-				return;
-			}
-			Command_PASTEBOX(pszText, nTextLen);
-			m_pCommanderView->AdjustScrollBars();
-			m_pCommanderView->Redraw();
-			return;
-		}
+	// 矩形コピーのデータなら矩形貼り付け
+	if (bColumnSelect)
+	{
+		HandleCommand(F_INSBOXTEXT, true, LPARAM(pszText), LPARAM(nTextLen), 0L, 0L);
+		return;
 	}
 
 	// 2007.10.04 ryoji
 	// 行コピー（MSDEVLineSelect形式）のテキストで末尾が改行になっていなければ改行を追加する
 	// ※レイアウト折り返しの行コピーだった場合は末尾が改行になっていない
-	if( bLineSelect ){
-		if( !WCODE::IsLineDelimiter(pszText[nTextLen - 1], GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol) ){
-			clipData.append(GetDocument()->m_cDocEditor.GetNewLineCode().GetValue2());
-			nTextLen = clipData.size();
-			pszText = clipData.data();
-		}
+	if (bLineSelect &&
+		!WCODE::IsLineDelimiter(clipData.back(), GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol))
+	{
+		clipData.append(GetDocEditor().GetNewLineCode().GetValue2());
+		nTextLen = clipData.size();
+		pszText = clipData.data();
 	}
 
-	if( bConvertEol ){
+	if (bConvertEol) {
+		// 改行コード変換後のサイズを計算する
 		auto nConvertedTextLen = ConvertEol( pszText, (ptrdiff_t)nTextLen, nullptr );
-		wchar_t	*pszConvertedText = new wchar_t[nConvertedTextLen];
+
+		// 改行コード変換後のテキストを格納するバッファを確保する
+		std::wstring buffer(nConvertedTextLen, L'\0');
+
+		// 改行コード変換を行う
+		auto pszConvertedText = buffer.data();
 		ConvertEol( pszText, nTextLen, pszConvertedText );
-		// テキストを貼り付け
-		Command_INSTEXT( true, pszConvertedText, nConvertedTextLen, true, bLineSelect );	// 2010.09.17 ryoji
-		delete [] pszConvertedText;
-	}else{
-		// テキストを貼り付け
-		Command_INSTEXT( true, pszText, nTextLen, true, bLineSelect );	// 2010.09.17 ryoji
+
+		// 変換後のテキストをclipDataに移動する
+		clipData.swap(buffer);
+		nTextLen = clipData.size();
+		pszText = clipData.data();
 	}
+
+	// テキストを貼り付け
+	constexpr auto bNoWaitCursor = true;
+	Command_INSTEXT( true, pszText, nTextLen, bNoWaitCursor, bLineSelect );
 
 	return;
 }
 
 //<< 2002/03/28 Azumaiya
 // メモリデータを矩形貼り付け用のデータと解釈して処理する。
-//  なお、この関数は Command_PASTEBOX(void) と、
-// 2769 : GetDocument()->m_cDocEditor.SetModified(true,true);	//	Jan. 22, 2002 genta
-// から、
-// 3057 : m_pCommanderView->SetDrawSwitch(true);	// 2002.01.25 hor
-// 間まで、一緒です。
-//  ですが、コメントを削ったり、#if 0 のところを削ったりしていますので、Command_PASTEBOX(void) は
-// 残すようにしました(下にこの関数を使った使ったバージョンをコメントで書いておきました)。
 //  なお、以下にあげるように Command_PASTEBOX(void) と違うところがあるので注意してください。
-// > 呼び出し側が責任を持って、
-// ・マウスによる範囲選択中である。
-// ・現在のフォントは固定幅フォントである。
-// の 2 点をチェックする。
 // > 再描画を行わない
 // です。
-//  なお、これらを呼び出し側に期待するわけは、「すべて置換」のような何回も連続で呼び出す
-// ときに、最初に一回チェックすればよいものを何回もチェックするのは無駄と判断したためです。
-// @note 2004.06.30 現在、すべて置換では使用していない
 void CViewCommander::Command_PASTEBOX( const wchar_t *szPaste, size_t cchPaste )
 {
 	auto nPasteSize = int(cchPaste);
 
-	/* これらの動作は残しておきたいのだが、呼び出し側で責任を持ってやってもらうことに変更。
-	if( m_pCommanderView->GetSelectionInfo().IsMouseSelecting() )	// マウスによる範囲選択中
-	{
-		ErrorBeep();
-		return;
-	}
-	if( !GetDllShareData().m_Common.m_bFontIs_FIXED_PITCH )	// 現在のフォントは固定幅フォントである
-	{
-		return;
-	}
-	*/
+	// この例外が出る場合、使い方が誤っているので、呼出元を修正すること。
+	if (GetSelectionInfo().IsMouseSelecting()) throw std::system_error(std::make_error_code(std::errc::not_supported), "Mouse Selecting.");
+
+	// 固定幅フォントでない場合、矩形貼り付け不可。しれっと抜ける
+	if (!GetDllShareData().m_Common.m_sView.m_bFontIs_FIXED_PITCH) return;
 
 	int				nBgn;
 	int				nPos;
@@ -404,54 +433,15 @@ void CViewCommander::Command_PASTEBOX( const wchar_t *szPaste, size_t cchPaste )
 	return;
 }
 
-/** 矩形貼り付け(クリップボードから矩形貼り付け)
-	@param [in] option 未使用
-
-	@date 2004.06.29 Moca 未使用だったものを有効にする
-	オリジナルのCommand_PASTEBOX(void)はばっさり削除 (genta)
-*/
-void CViewCommander::Command_PASTEBOX( [[maybe_unused]] LPARAM option )
-{
-	if( m_pCommanderView->GetSelectionInfo().IsMouseSelecting() )	// マウスによる範囲選択中
-	{
-		ErrorBeep();
-		return;
-	}
-
-	if( !GetDllShareData().m_Common.m_sView.m_bFontIs_FIXED_PITCH )	// 現在のフォントは固定幅フォントである
-	{
-		return;
-	}
-
-	// クリップボードからデータを取得
-	CNativeW	cmemClip;
-	if( !m_pCommanderView->MyGetClipboardData( cmemClip, nullptr ) ){
-		ErrorBeep();
-		return;
-	}
-	// 2004.07.13 Moca \0コピー対策
-	const size_t cchText = cmemClip.GetStringLength();
-	const wchar_t *pszText = cmemClip.GetStringPtr();
-
-	Command_PASTEBOX(pszText, cchText);
-	m_pCommanderView->AdjustScrollBars(); // 2007.07.22 ryoji
-	m_pCommanderView->Redraw();			// 2002.01.25 hor
-}
-
 /*! 矩形文字列挿入
 */
 void CViewCommander::Command_INSBOXTEXT( const wchar_t *pszPaste, int nPasteSize )
 {
-	if( m_pCommanderView->GetSelectionInfo().IsMouseSelecting() )	// マウスによる範囲選択中
-	{
-		ErrorBeep();
-		return;
-	}
+	// この例外が出る場合、使い方が誤っているので、呼出元を修正すること。
+	if (GetSelectionInfo().IsMouseSelecting()) throw std::system_error(std::make_error_code(std::errc::not_supported), "Mouse Selecting.");
 
-	if( !GetDllShareData().m_Common.m_sView.m_bFontIs_FIXED_PITCH )	// 現在のフォントは固定幅フォントである
-	{
-		return;
-	}
+	// 固定幅フォントでない場合、矩形貼り付け不可。しれっと抜ける
+	if (!GetDllShareData().m_Common.m_sView.m_bFontIs_FIXED_PITCH) return;
 
 	Command_PASTEBOX(pszPaste, nPasteSize);
 	m_pCommanderView->AdjustScrollBars(); // 2007.07.22 ryoji
@@ -475,10 +465,8 @@ void CViewCommander::Command_INSTEXT(
 	const CLogicRange*	pcSelectLogic	//!< [in] オプション。高速モードのときの削除範囲ロジック単位
 )
 {
-	if( m_pCommanderView->GetSelectionInfo().IsMouseSelecting() ){	/* マウスによる範囲選択中 */
-		ErrorBeep();
-		return;
-	}
+	// この例外が出る場合、使い方が誤っているので、呼出元を修正すること。
+	if (GetSelectionInfo().IsMouseSelecting()) throw std::system_error(std::make_error_code(std::errc::not_supported), "Mouse Selecting.");
 
 	if( nTextLen < 0 ){
 		nTextLen = wcslen( pszText );
@@ -607,34 +595,33 @@ end_of_func:
 	return;
 }
 
-/* 最後にテキストを追加 */
+/*!
+ * @brief 最後にテキストを追加
+ *
+ * @param[in] pszData 追加するテキスト。
+ * @param[in] cchData 追加するテキストの長さ。
+ * 
+ * @note 「テキスト長自動計算」は削除。
+ */
 void CViewCommander::Command_ADDTAIL(
-	const wchar_t*	pszData,	//!< 追加するテキスト
-	int				nDataLen	//!< 追加するテキストの長さ。文字単位。-1を指定すると、テキスト終端まで。
+	const wchar_t*	pszData,
+	size_t			cchData
 )
 {
-	//テキスト長自動計算
-	if(nDataLen==-1 && pszData!=nullptr)nDataLen = (int)wcslen(pszData);
+	// この例外が出る場合、使い方が誤っているので、呼出元を修正すること。
+	if (GetSelectionInfo().IsMouseSelecting()) throw std::system_error(std::make_error_code(std::errc::not_supported), "Mouse Selecting.");
 
-	GetDocument()->m_cDocEditor.SetModified(true,true);	//	Jan. 22, 2002 genta
+	// この例外が出る場合、使い方が誤っているので、呼出元を修正すること。
+	if (0 != cchData && !pszData) throw std::invalid_argument("pszData is required");
 
-	/*ファイルの最後に移動 */
-	Command_GOFILEEND( false );
+	// ファイルの最後に移動
+	Command_GOFILEEND(false);
 
-	/* 現在位置にデータを挿入 */
-	CLayoutPoint ptLayoutNew;	// 挿入された部分の次の位置
-	m_pCommanderView->InsertData_CEditView(
-		GetCaret().GetCaretLayoutPos(),
-		pszData,
-		nDataLen,
-		&ptLayoutNew,
-		true
-	);
+	// 挿入するテキストを取得する
+	std::wstring_view text{ pszData, cchData };
 
-	/* 挿入データの最後へカーソルを移動 */
-	// Sep. 2, 2002 すなふき アンダーラインの表示が残ってしまう問題を修正
-	GetCaret().MoveCursor( ptLayoutNew, true );
-	GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+	// 現在位置にデータを挿入
+	_InsText(text);
 }
 
 //選択範囲内全行コピー
@@ -1017,13 +1004,7 @@ void CViewCommander::Command_COPY_COLOR_HTML(bool bLineNumber)
 	}
 	cmemClip.AppendString(L"</pre>", 6);
 
-	CClipboard cClipboard( GetEditWindow()->GetHwnd() );
-	if(!cClipboard){
-		return;
-	}
-	cClipboard.Empty();
-	cClipboard.SetHtmlText(cmemClip);
-	cClipboard.SetText(cmemClip.GetStringPtr(), cmemClip.GetStringLength(), false, false);
+	CClipboard::SetHtmlText(cmemClip);
 }
 
 /*!
@@ -1091,36 +1072,31 @@ void CViewCommander::Command_COPY_COLOR_HTML_LINENUMBER()
 */
 void CViewCommander::Command_COPYFILENAME( void )
 {
-	if( GetDocument()->m_cDocFile.GetFilePathClass().IsValidPath() ){
-		/* クリップボードにデータを設定 */
-		const WCHAR* pszFile = GetDocument()->m_cDocFile.GetFileName();
-		m_pCommanderView->MySetClipboardData( pszFile , wcslen( pszFile ), false );
-	}
-	else{
-		ErrorBeep();
-	}
+	// この例外が出る場合、使い方が誤っているので、呼出元を修正すること。
+	if (!GetDocument()->m_cDocFile.GetFilePathClass().IsValidPath()) throw std::system_error(std::make_error_code(std::errc::not_supported), "The document has not yet been saved.");
+
+	/* クリップボードにデータを設定 */
+	const auto pszFile = GetDocument()->m_cDocFile.GetFileName();
+	m_pCommanderView->MySetClipboardData( pszFile );
 }
 
 /* 現在編集中のファイルのパス名をクリップボードにコピー */
 void CViewCommander::Command_COPYPATH( void )
 {
-	if( GetDocument()->m_cDocFile.GetFilePathClass().IsValidPath() ){
-		/* クリップボードにデータを設定 */
-		const WCHAR* szPath = GetDocument()->m_cDocFile.GetFilePath();
-		m_pCommanderView->MySetClipboardData( szPath, wcslen(szPath), false );
-	}
-	else{
-		ErrorBeep();
-	}
+	// この例外が出る場合、使い方が誤っているので、呼出元を修正すること。
+	if (!GetDocument()->m_cDocFile.GetFilePathClass().IsValidPath()) throw std::system_error(std::make_error_code(std::errc::not_supported), "The document has not yet been saved.");
+
+	/* クリップボードにデータを設定 */
+	const auto szPath = GetDocument()->m_cDocFile.GetFilePath();
+	m_pCommanderView->MySetClipboardData( szPath );
 }
 
 /* 現在編集中のファイルのフォルダー名をクリップボードにコピー */
 void CViewCommander::Command_COPYDIRPATH( void )
 {
-	if (!GetDocument()->m_cDocFile.GetFilePathClass().IsValidPath()) {
-		ErrorBeep();
-		return;
-	}
+	// この例外が出る場合、使い方が誤っているので、呼出元を修正すること。
+	if (!GetDocument()->m_cDocFile.GetFilePathClass().IsValidPath()) throw std::system_error(std::make_error_code(std::errc::not_supported), "The document has not yet been saved.");
+
 	std::wstring strFolder(GetDocument()->m_cDocFile.GetFilePathClass().GetDirPath());
 	
 	/* 末尾にバックスラッシュがあれば取り除く */
@@ -1132,26 +1108,23 @@ void CViewCommander::Command_COPYDIRPATH( void )
 	}
 	
 	/* クリップボードにフォルダー名をコピー */
-	m_pCommanderView->MySetClipboardData( strFolder.c_str(), strFolder.size(), false );
+	m_pCommanderView->MySetClipboardData( strFolder );
 }
 
 //	May 9, 2000 genta
 /* 現在編集中のファイルのパス名とカーソル位置をクリップボードにコピー */
 void CViewCommander::Command_COPYTAG( void )
 {
-	if( GetDocument()->m_cDocFile.GetFilePathClass().IsValidPath() ){
-		CLogicPoint ptColLine;
+	// この例外が出る場合、使い方が誤っているので、呼出元を修正すること。
+	if (!GetDocument()->m_cDocFile.GetFilePathClass().IsValidPath()) throw std::system_error(std::make_error_code(std::errc::not_supported), "The document has not yet been saved.");
 
-		//	論理行番号を得る
-		GetDocument()->m_cLayoutMgr.LayoutToLogic( GetCaret().GetCaretLayoutPos(), &ptColLine );
+	//	論理行番号を得る
+	CLogicPoint ptColLine;
+	GetLayoutMgr().LayoutToLogic(GetCaret().GetCaretLayoutPos(), &ptColLine);
 
-		/* クリップボードにデータを設定 */
-		std::wstring buffer = strprintf(L"%s (%d,%d): ", GetDocument()->m_cDocFile.GetFilePath(), int(ptColLine.y) + 1, int(ptColLine.x) + 1 );
-		m_pCommanderView->MySetClipboardData(buffer.c_str(), buffer.length(), false);
-	}
-	else{
-		ErrorBeep();
-	}
+	/* クリップボードにデータを設定 */
+	std::wstring buffer = strprintf(L"%s (%d,%d): ", GetDocument()->m_cDocFile.GetFilePath(), int(ptColLine.y) + 1, int(ptColLine.x) + 1 );
+	m_pCommanderView->MySetClipboardData(buffer);
 }
 
 ////キー割り当て一覧をコピー
@@ -1170,6 +1143,5 @@ void CViewCommander::Command_CREATEKEYBINDLIST( void )
 	);
 
 	// Windowsクリップボードにコピー
-	//2004.02.17 Moca 関数化
-	SetClipboardText( CEditWnd::getInstance()->m_cSplitterWnd.GetHwnd(), cMemKeyList.GetStringPtr(), cMemKeyList.GetStringLength() );
+	m_pCommanderView->MySetClipboardData(cMemKeyList);
 }

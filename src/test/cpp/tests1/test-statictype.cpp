@@ -523,6 +523,7 @@ TEST(NullTerminatedString, test007)
 	EXPECT_THAT(value, StrEq(L""));
 	EXPECT_THAT(value.uses_buffer(), IsFalse());
 	EXPECT_THAT(value.c_str(), IsNull());
+	EXPECT_THAT(value.optStr() , Eq(std::nullopt));
 }
 
 //! @brief 文字列として扱える型で初期化
@@ -623,3 +624,26 @@ TEST(NullTerminatedString, test103)
 }
 
 } // namespace cxx
+
+/*!
+ * @brief コマンドラインの組み立て: 入りきらない文字列は足さず、書く位置も変えない(#2889)
+ */
+TEST(CCommandLineString, AppendFOverflow)
+{
+	CCommandLineString cmdLine;
+	const std::wstring head(1000, L'a');
+	EXPECT_THAT(cmdLine.AppendF(L"%s", head.c_str()), IsTrue());
+
+	// 1000 + 31 文字は入りきらない(上限は 1023 文字)
+	const std::wstring tooLong(31, L'b');
+	EXPECT_THAT(cmdLine.AppendF(L"%s", tooLong.c_str()), IsFalse());
+	EXPECT_THAT(cmdLine.length(), Eq(size_t(1000)));
+	EXPECT_THAT(cmdLine.c_str(), StrEq(head));
+
+	// ちょうど 1023 文字までは入る
+	const std::wstring fit(23, L'c');
+	EXPECT_THAT(cmdLine.AppendF(L"%s", fit.c_str()), IsTrue());
+	EXPECT_THAT(cmdLine.length(), Eq(size_t(1023)));
+	EXPECT_THAT(cmdLine.AppendF(L"d"), IsFalse());
+	EXPECT_THAT(cmdLine.c_str(), StrEq(head + fit));
+}

@@ -68,9 +68,12 @@ const DWORD p_helpids[] = {
 
 CDlgGrepReplace::CDlgGrepReplace()
 {
-	if( 0 < m_pShareData->m_sSearchKeywords.m_aReplaceKeys.size() ){
-		m_strText2 = m_pShareData->m_sSearchKeywords.m_aReplaceKeys[0];
+	if (CRecentReplace replaceKeys;
+		!replaceKeys.empty())
+	{
+		m_strText2 = replaceKeys.GetItemText(0);
 	}
+
 	return;
 }
 
@@ -97,47 +100,15 @@ int CDlgGrepReplace::DoModal( HINSTANCE hInstance, HWND hwndParent, const WCHAR*
 	m_nGrepCharSet = m_pShareData->m_Common.m_sSearch.m_nGrepCharSet;			// 文字コードセット
 	m_nGrepOutputLineType = m_pShareData->m_Common.m_sSearch.m_nGrepOutputLineType;	// 行を出力するか該当部分だけ出力するか
 	m_nGrepOutputStyle = m_pShareData->m_Common.m_sSearch.m_nGrepOutputStyle;	// Grep: 出力形式
+	m_bGrepOutputFileOnly = m_pShareData->m_Common.m_sSearch.m_bGrepOutputFileOnly;	// ファイル毎最初のみ検索
+	m_bGrepOutputBaseFolder = m_pShareData->m_Common.m_sSearch.m_bGrepOutputBaseFolder;	// ベースフォルダー表示
+	m_bGrepSeparateFolder = m_pShareData->m_Common.m_sSearch.m_bGrepSeparateFolder;	// フォルダー毎に表示
 	m_bGrepExceptFileRegexp = m_pShareData->m_Common.m_sSearch.m_bGrepExceptFileRegexp;	// 除外ファイルを正規表現で指定する
 	m_bPaste = false;
 	m_bBackup = m_pShareData->m_Common.m_sSearch.m_bGrepBackup;
 
-	if( m_szFile[0] == L'\0' && m_pShareData->m_sSearchKeywords.m_aGrepFiles.size() ){
-		wcscpy( m_szFile, m_pShareData->m_sSearchKeywords.m_aGrepFiles[0] );		/* 検索ファイル */
-	}
-	if( m_szFolder[0] == L'\0' && m_pShareData->m_sSearchKeywords.m_aGrepFolders.size() ){
-		wcscpy( m_szFolder, m_pShareData->m_sSearchKeywords.m_aGrepFolders[0] );	/* 検索フォルダー */
-	}
-	
-	/* 除外ファイル */
-	if (m_szExcludeFile[0] == L'\0') {
-		if (m_pShareData->m_sSearchKeywords.m_aExcludeFiles.size()) {
-			wcscpy(m_szExcludeFile, m_pShareData->m_sSearchKeywords.m_aExcludeFiles[0]);
-		}
-		else {
-			/* ユーザーの利便性向上のために除外ファイルに対して初期値を設定する */
-			wcscpy(m_szExcludeFile, DEFAULT_EXCLUDE_FILE_PATTERN);	/* 除外ファイル */
-
-			/* 履歴に残して後で選択できるようにする */
-			m_pShareData->m_sSearchKeywords.m_aExcludeFiles.push_back(DEFAULT_EXCLUDE_FILE_PATTERN);
-		}
-	}
-
-	/* 除外フォルダー */
-	if (m_szExcludeFolder[0] == L'\0') {
-		if (m_pShareData->m_sSearchKeywords.m_aExcludeFolders.size()) {
-			wcscpy(m_szExcludeFolder, m_pShareData->m_sSearchKeywords.m_aExcludeFolders[0]);
-		}
-		else {
-			/* ユーザーの利便性向上のために除外フォルダーに対して初期値を設定する */
-			wcscpy(m_szExcludeFolder, DEFAULT_EXCLUDE_FOLDER_PATTERN);	/* 除外フォルダー */
-			
-			/* 履歴に残して後で選択できるようにする */
-			m_pShareData->m_sSearchKeywords.m_aExcludeFolders.push_back(DEFAULT_EXCLUDE_FOLDER_PATTERN);
-		}
-	}
-
 	if( pszCurrentFilePath ){	// 2010.01.10 ryoji
-		wcscpy(m_szCurrentFilePath, pszCurrentFilePath);
+		wcscpy_s(m_szCurrentFilePath, pszCurrentFilePath);
 	}
 
 	return (int)CDialog::DoModal( hInstance, hwndParent, IDD_GREP_REPLACE, lParam );
@@ -167,9 +138,10 @@ BOOL CDlgGrepReplace::OnCbnDropDown( HWND hwndCtl, int wID )
 	switch( wID ){
 	case IDC_COMBO_TEXT2:
 		if ( ::SendMessage(hwndCtl, CB_GETCOUNT, 0L, 0L) == 0) {
-			const auto& keys = m_pShareData->m_sSearchKeywords.m_aReplaceKeys;
-			for( int i = 0; i < keys.size(); ++i ){
-				ApiWrap::Combo_AddString( hwndCtl, keys[i] );
+			const CRecentReplace replaceKeys{};
+			const auto nSize = replaceKeys.GetItemCount();
+			for( int i = 0; i < nSize; ++i ){
+				ApiWrap::Combo_AddString(hwndCtl, replaceKeys.GetItemText(i));
 			}
 		}
 		break;
@@ -185,6 +157,26 @@ BOOL CDlgGrepReplace::OnDestroy()
 	return CDlgGrep::OnDestroy();
 }
 
+namespace {
+
+/*!
+	クリップボードの中身が、ラインモードで貼り付ける行コピーかを返す
+
+	Grep置換の貼り付けは行データに対応しないので、ダイアログで受け付けない。
+	ラインモード貼り付けを可能にしていなければ、行コピーも普通のテキストとして貼り付けるので false を返す。
+*/
+bool IsLineModeClipboard( const CEditView& cEditView )
+{
+	if( !GetDllShareData().m_Common.m_sEdit.m_bEnableLineModePaste ){
+		return false;
+	}
+	CNativeW cmemClip;
+	bool bLineSelect = false;
+	return cEditView.MyGetClipboardData( cmemClip, nullptr, &bLineSelect ) && bLineSelect;
+}
+
+} // namespace
+
 BOOL CDlgGrepReplace::OnBnClicked( int wID )
 {
 	switch( wID ){
@@ -196,11 +188,17 @@ BOOL CDlgGrepReplace::OnBnClicked( int wID )
 		{
 			bool bStop = false;
 			CEditView* pcEditView = (CEditView*)m_lParam;
-			if( ::IsDlgButtonChecked( GetHwnd(), IDC_CHK_PASTE ) &&
-				!pcEditView->m_pcEditDoc->m_cDocEditor.IsEnablePaste() ){
-				OkMessage( GetHwnd(), LS(STR_DLGREPLC_CLIPBOARD) );
-				::CheckDlgButton( GetHwnd(), IDC_CHK_PASTE, FALSE );
-				bStop = true;
+			if( ::IsDlgButtonChecked( GetHwnd(), IDC_CHK_PASTE ) ){
+				if( !pcEditView->m_pcEditDoc->m_cDocEditor.IsEnablePaste() ){
+					OkMessage( GetHwnd(), LS(STR_DLGREPLC_CLIPBOARD) );
+					bStop = true;
+				}else if( IsLineModeClipboard( *pcEditView ) ){
+					OkMessage( GetHwnd(), LS(STR_GREP_PASTE_LINECOPY) );
+					bStop = true;
+				}
+				if( bStop ){
+					::CheckDlgButton( GetHwnd(), IDC_CHK_PASTE, FALSE );
+				}
 			}
 			::DlgItem_Enable( GetHwnd(), IDC_COMBO_TEXT2, !IsDlgButtonCheckedBool( GetHwnd(), IDC_CHK_PASTE ) );
 			if( wID == IDOK && bStop ){
@@ -244,12 +242,13 @@ int CDlgGrepReplace::GetData( void )
 	}
 
 	m_bBackup = IsDlgButtonCheckedBool( GetHwnd(), IDC_CHK_BACKUP );
-	m_pShareData->m_Common.m_sSearch.m_bGrepBackup = m_bBackup;
 
+	// 共有設定と履歴に書くのは、入力の確認(CDlgGrep::GetData())がすべて通った後にする
 	if( !CDlgGrep::GetData() ){
 		return FALSE;
 	}
 
+	m_pShareData->m_Common.m_sSearch.m_bGrepBackup = m_bBackup;
 	if( m_strText2.size() < _MAX_PATH ){
 		CSearchKeywordManager().AddToReplaceKeyArr( m_strText2.c_str() );
 	}

@@ -42,6 +42,7 @@
   <PropertyGroup Label="UserMacros">
     <IntDir>..\build\$(Platform)\$(Configuration)\sakura_core\</IntDir>
     <OutDir>..\$(Platform)\$(Configuration)\</OutDir>
+    <GenerateManifest>false</GenerateManifest>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)'=='Debug'">
     <LinkIncremental>false</LinkIncremental>
@@ -74,7 +75,6 @@
       <SubSystem>Windows</SubSystem>
       <AdditionalDependencies>comctl32.lib;Imm32.lib;mpr.lib;Shlwapi.lib;Dwmapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalOptions>/MANIFESTINPUT:..\build\$(Platform)\CMakeTools\sakura.exe.manifest</AdditionalOptions>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)'=='Debug'">
@@ -92,6 +92,7 @@
     <Link>
       <ImageHasSafeExceptionHandlers>false</ImageHasSafeExceptionHandlers>
       <LinkTimeCodeGenerationObjectFile />
+      <Profile>true</Profile>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)'=='Release'">
@@ -150,6 +151,7 @@
   <ItemGroup>
     <ClInclude Include="..\src\main\cpp\basis\initialization_error.hpp" />
     <ClInclude Include="..\src\main\cpp\basis\make_initialization_error.hpp" />
+    <ClInclude Include="..\src\main\cpp\cmd\ECopyAndPasteMode.hpp" />
     <ClInclude Include="..\src\main\cpp\extmodule\DbgHelp.hpp" />
     <ClInclude Include="..\src\main\cpp\util\debug\MiniDumpWriter.hpp" />
     <ClInclude Include="..\src\main\cpp\util\debug\StackTraceWriter.hpp" />
@@ -160,6 +162,7 @@
     <ClInclude Include="..\src\main\cpp\util\file\MappedFileView.hpp" />
     <ClInclude Include="..\src\main\cpp\util\file\NamedFilePointer.hpp" />
     <ClInclude Include="..\src\main\cpp\util\format\PrintfArg.hpp" />
+    <ClInclude Include="..\src\main\cpp\util\ole\OleInit.hpp" />
     <ClInclude Include="..\src\main\cpp\util\os\Bcrypt.hpp" />
     <ClInclude Include="..\src\main\cpp\util\os\Comdlg32.hpp" />
     <ClInclude Include="..\src\main\cpp\util\os\Kernel32.hpp" />
@@ -227,6 +230,7 @@
     <ClInclude Include="charset\CShiftJis.h" />
     <ClInclude Include="charset\CUnicode.h" />
     <ClInclude Include="charset\CUnicodeBe.h" />
+    <ClInclude Include="charset\CUtf32.h" />
     <ClInclude Include="charset\CUtf7.h" />
     <ClInclude Include="charset\CUtf8.h" />
     <ClInclude Include="env\CHokanMgr.h" />
@@ -536,6 +540,7 @@
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="sakura_rc.rc" />
+    <ResourceCompile Include="$(CMakeToolsBuildDir)sakura_manifest.rc" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="..\src\main\cpp\basis\initialization_error.cpp" />
@@ -550,6 +555,7 @@
     <ClCompile Include="..\src\main\cpp\util\file\FilePointer.cpp" />
     <ClCompile Include="..\src\main\cpp\util\file\MappedFileView.cpp" />
     <ClCompile Include="..\src\main\cpp\util\file\NamedFilePointer.cpp" />
+    <ClCompile Include="..\src\main\cpp\util\ole\OleInit.cpp" />
     <ClCompile Include="..\src\main\cpp\util\os\Bcrypt.cpp" />
     <ClCompile Include="..\src\main\cpp\util\os\Comdlg32.cpp" />
     <ClCompile Include="..\src\main\cpp\util\os\Kernel32.cpp" />
@@ -605,6 +611,7 @@
     <ClCompile Include="charset\CShiftJis.cpp" />
     <ClCompile Include="charset\CUnicode.cpp" />
     <ClCompile Include="charset\CUnicodeBe.cpp" />
+    <ClCompile Include="charset\CUtf32.cpp" />
     <ClCompile Include="charset\CUtf7.cpp" />
     <ClCompile Include="charset\CUtf8.cpp" />
     <ClCompile Include="env\CHokanMgr.cpp" />

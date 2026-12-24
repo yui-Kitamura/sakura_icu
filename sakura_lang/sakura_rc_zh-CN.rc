@@ -2308,6 +2308,8 @@ BEGIN
     F_CUT_LINE              "剪切整行"
     F_DELETE_LINE           "删除整行"
     F_DUPLICATELINE         "复制行"
+    F_MOVELINE_UP           "上移行"
+    F_MOVELINE_DOWN         "下移行"
 END
 
 STRINGTABLE
@@ -3433,8 +3435,11 @@ BEGIN
     STR_GREP_ERR_ENUMKEYS0  "(未知)"
     STR_GREP_ERR_ENUMKEYS1  "不能在文件指定的目录中使用通配符。"
     STR_GREP_ERR_ENUMKEYS2  "不能在文件指定中使用完整路径。"
+    STR_GREP_ERR_CHARSET    "字符编码集的指定不正确。(%d)"
     STR_GREP_ERR_EXCLUDE_REGEXP "排除文件的正则表达式无效。"
     STR_GREP_ERR_FILEOPEN   "文件打开错误 [%s]\r\n"
+    STR_GREP_THISTEXT_NOT_RECORDED "在当前文本中执行的 Grep 不会记录到键盘宏中。"
+    STR_GREP_PASTE_LINECOPY "整行复制的数据不能在 Grep 替换中粘贴。"
 END
 
 STRINGTABLE
@@ -3443,6 +3448,7 @@ BEGIN
     STR_GREP_REPLACE_COUNT  "已替换 %d 个项目。\r\n"
     STR_GREP_REP_ERR_DELETE "文件删除失败。"
     STR_GREP_REP_ERR_REPLACE "文件替换失败。"
+    STR_GREP_REP_ERR_MODIFIED "其他窗口中有未保存的更改，未替换。"
     STR_GREP_ERR_FILEWRITE  "文件写入错误 [%s]\r\n"
     STR_ERR_DLGMACRO17      "未定义Grep替换目标。"
     STR_FILETREE_FROM_COMMON "设置: 通用"

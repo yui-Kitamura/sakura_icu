@@ -10,9 +10,12 @@
 #pragma once
 
 #include "basis/CEol.h"
+#include "cmd/ECopyAndPasteMode.hpp"
 #include "env/DLLSHAREDATA.h"
 #include "types/CType.h"
 #include "util/MessageBoxF.h"
+
+#include <string_view>
 
 class CEditView;
 enum EFunctionCode;
@@ -62,6 +65,13 @@ private:
 
 	// -- -- -- -- 以下、コマンド処理関数群 -- -- -- -- //
 public:
+	/*!
+	 * @brief コマンドが現在利用できない状態か調べる
+	 */
+	bool IsCommandUnavailable(
+		EFunctionCode	nCommand
+	) const;
+
 	BOOL HandleCommand(
 		EFunctionCode	nCommand,
 		bool			bRedraw,
@@ -135,6 +145,7 @@ public:
 	void Command_CUT_LINE( void );			/* 行切り取り(折り返し単位) */
 	void Command_DELETE_LINE( void );		/* 行削除(折り返し単位) */
 	void Command_DUPLICATELINE( void );		/* 行の二重化(折り返し単位) */
+	void Command_MOVELINE( bool bUp );		/* 行を上下に移動(改行単位) */
 	void Command_INDENT( wchar_t cChar, EIndentType = INDENT_NONE ); /* インデント ver 1 */
 // From Here 2001.12.03 hor
 //	void Command_INDENT( const char*, int );/* インデント ver0 */
@@ -204,10 +215,10 @@ public:
 //	int Command_UP_BOX( BOOL );				/* (矩形選択)カーソル上移動 */
 
 	/* クリップボード系 */
-	void Command_CUT( void );						/* 切り取り（選択範囲をクリップボードにコピーして削除）*/
-	void Command_COPY( bool bIgnoreLockAndDisable, bool bAddCRLFWhenCopy, EEolType neweol = EEolType::none );/* コピー(選択範囲をクリップボードにコピー) */
+	void Command_CUT(LPARAM option = 0);						/* 切り取り（選択範囲をクリップボードにコピーして削除）*/
+	bool Command_COPY(LPARAM option, std::optional<EEolType> optNewEol = std::nullopt);
 	void Command_PASTE( int option );						/* 貼り付け（クリップボードから貼り付け）*/
-	void Command_PASTEBOX( LPARAM option );					/* 矩形貼り付け（クリップボードから矩形貼り付け）*/
+
 	//<< 2002/03/29 Azumaiya
 	/* 矩形貼り付け（引数渡しでの張り付け）*/
 	void Command_PASTEBOX( const wchar_t *szPaste, size_t nPasteSize );
@@ -230,7 +241,7 @@ public:
 		const CLogicRange*	psDelRangeLogicFast = nullptr	//!< [out, opt] 高速モードのときの削除範囲ロジック単位。🌟そのうち削除します。
 	);
 
-	void Command_ADDTAIL( const wchar_t* pszData, int nDataLen);	/* 最後にテキストを追加 */
+	void Command_ADDTAIL(const wchar_t* pszData, size_t cchData);
 	void Command_COPYFILENAME( void );				/* このファイル名をクリップボードにコピー */ //2002/2/3 aroka
 	void Command_COPYPATH( void );					/* このファイルのパス名をクリップボードにコピー */
 	void Command_COPYDIRPATH( void );				/* このファイルのフォルダー名をクリップボードにコピー */
@@ -411,6 +422,14 @@ public:
 	/* その他 */
 
 private:
+	/*!
+	 * @brief 現在位置にテキストを挿入する
+	 */
+	bool _InsText(
+		std::wstring_view text,
+		bool bRedraw = true
+	);
+
 	void MoveViewTopLine(CLayoutInt nViewTopLine);
 
 	/*!

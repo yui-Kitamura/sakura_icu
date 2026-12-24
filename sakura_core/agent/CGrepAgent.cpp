@@ -6,6 +6,7 @@
 */
 #include "StdAfx.h"
 #include "agent/CGrepAgent.h"
+#include "CEditApp.h"
 #include "basis/GrepInfo.h"
 #include "grep/CGrepEnumKeys.h"
 #include "grep/CGrepEnumFilterFiles.h"
@@ -334,6 +335,146 @@ bool AddFileSizeKB( int& nWorkKB, ULONGLONG nFileSize )
 	return true;
 }
 
+/*!
+	@brief 結果に出す「ファイルを開けなかった」行を作る
+
+	理由が取れたときは、文言の末尾の改行の前に、空白を挟んで Windows のメッセージを付ける。
+	メッセージは OS の言語で出る。理由が取れないとき(0、またはメッセージの無いコード)は付けない。
+
+	@param[in]	pszFullPath	開けなかったファイルのパス
+	@param[in]	dwError		開けなかった理由(Windows のエラーコード。取れなかったときは 0)
+	@return	結果に足す 1 行(末尾の改行を含む)
+*/
+std::wstring FormatFileOpenError( const WCHAR* pszFullPath, DWORD dwError )
+{
+	CNativeW cmemLine( LS(STR_GREP_ERR_FILEOPEN) );
+	cmemLine.Replace( L"%s", pszFullPath );
+	std::wstring strLine( cmemLine.GetStringPtr(), cmemLine.GetStringLength() );
+
+	std::array<WCHAR, 512> szReason{};
+	DWORD nReasonLen = 0;
+	if( dwError != 0 ){
+		nReasonLen = ::FormatMessageW( FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, dwError,
+			MAKELANGID( LANG_NEUTRAL, SUBLANG_DEFAULT ), szReason.data(), DWORD( szReason.size() ), nullptr );
+	}
+	// メッセージの末尾の改行と空白は落とす
+	std::wstring_view reason( szReason.data(), nReasonLen );
+	reason = reason.substr( 0, reason.find_last_not_of( L"\r\n " ) + 1 );
+	if( reason.empty() ){
+		return strLine;
+	}
+	strLine.insert( strLine.find_last_not_of( L"\r\n" ) + 1, std::wstring( L" " ).append( reason ) );
+	return strLine;
+}
+
+/*!
+	@brief 編集中のテキストの検索(:HWND:)で、対象が自分のウィンドウなら、自分の文書の今の行数を返す
+
+	対象が自分のウィンドウ(結果のウィンドウで「編集中のテキストから検索」をしたとき)は、
+	対象と出力先が同じ文書になる。行数はメッセージで聞かず、自分の文書から直接取る。
+
+	@param[in]	hWndTarget	対象のウィンドウ。nullptr(ファイルを検索する)なら空を返す
+	@param[in]	hWndSelf	自分のウィンドウ
+	@param[in]	cDocLineMgr	自分の文書の行
+	@return	行数。対象がほかのウィンドウ・ファイルなら空(今の行数まで読む)
+*/
+std::optional<int> GetTargetLineCount( const HWND__* hWndTarget, const HWND__* hWndSelf, const CDocLineMgr& cDocLineMgr )
+{
+	if( !hWndTarget || hWndTarget != hWndSelf ){
+		return std::nullopt;
+	}
+	return int( cDocLineMgr.GetLineCount() );
+}
+
+/*!
+	@brief Grep の文字コードセットの指定が使える値かを返す
+
+	ダイアログは一覧から選ぶが、マクロの 5 番目の引数と -GCODE は値を確かめずに渡ってくる。
+	UTF-16 のコードページ番号(1200・1201)は、CFileLoad::FileOpen() が UTF-16 として読むので使える値とする。
+
+	@param[in]	nCharSet	文字コードセットの指定
+	@retval true	使える(自動判別・文字コードセット・使えるコードページ)
+	@retval false	使えない
+*/
+bool IsValidGrepCharSet( ECodeType nCharSet )
+{
+	return CODE_AUTODETECT == nCharSet
+		|| 1200 == nCharSet
+		|| 1201 == nCharSet
+		|| IsValidCodeOrCPType( nCharSet );
+}
+
+/*!
+	@brief 標準出力がディスクのファイルなら、そのファイルの名前とボリューム・ファイルの番号を返す
+
+	-GOPT=U の結果を、検索するフォルダーの中のファイルに受けると、書いている結果をそのファイルから読んで検索する。
+	そのファイルを検索・置換の対象から外すのに使う。
+
+	@param[in]	bStdout	標準出力に書くか(-GOPT=U)
+	@return	標準出力を受けるファイル。bStdout が false のとき・標準出力がディスクのファイルでない(コンソール・パイプ)とき・情報を取れないときは空
+*/
+std::optional<SGrepStdoutFile> GetStdoutFile( bool bStdout )
+{
+	if( !bStdout ){
+		return std::nullopt;
+	}
+	HANDLE hOut = ::GetStdHandle( STD_OUTPUT_HANDLE );
+	if( !hOut || INVALID_HANDLE_VALUE == hOut || FILE_TYPE_DISK != ::GetFileType( hOut ) ){
+		return std::nullopt;
+	}
+	BY_HANDLE_FILE_INFORMATION info{};
+	if( !::GetFileInformationByHandle( hOut, &info ) ){
+		return std::nullopt;
+	}
+	// ファイル名は、対象のファイルを開いて比べる前の絞り込みに使う
+	const DWORD cchPath = ::GetFinalPathNameByHandleW( hOut, nullptr, 0, FILE_NAME_NORMALIZED );
+	if( 0 == cchPath ){
+		return std::nullopt;
+	}
+	std::wstring strPath( cchPath, L'\0' );
+	const DWORD cchCopied = ::GetFinalPathNameByHandleW( hOut, strPath.data(), cchPath, FILE_NAME_NORMALIZED );
+	if( 0 == cchCopied || cchPath <= cchCopied ){
+		return std::nullopt;
+	}
+	strPath.resize( cchCopied );
+	return SGrepStdoutFile{
+		strPath.substr( strPath.find_last_of( L'\\' ) + 1 ),
+		info.dwVolumeSerialNumber,
+		( static_cast<ULONGLONG>( info.nFileIndexHigh ) << 32 ) | info.nFileIndexLow
+	};
+}
+
+/*!
+	@brief フォルダーの中のファイルが、標準出力を受けるファイルかを返す
+
+	名前が同じときだけファイルを開き、ボリュームとファイルの番号で比べる。
+	パスの書き方(大文字・小文字、短い名前など)が違っても、同じファイルなら同じとする。
+
+	@param[in]	folder		検索するフォルダー(末尾の \ は無い)
+	@param[in]	file		フォルダーからの相対のファイル名(検索キーにフォルダーを含むと sub\a.txt の形)
+	@param[in]	stdoutFile	標準出力を受けるファイル(GetStdoutFile() の結果)
+*/
+bool IsStdoutFile( std::wstring_view folder, std::wstring_view file, const SGrepStdoutFile& stdoutFile )
+{
+	// 名前が違えば開かない(対象のファイルをすべて開き直すと遅くなるため)
+	if( const auto name = file.substr( file.find_last_of( L"\\/" ) + 1 );
+		CSTR_EQUAL != ::CompareStringOrdinal( name.data(), int( name.length() ), stdoutFile.strName.c_str(), int( stdoutFile.strName.length() ), TRUE ) ){
+		return false;
+	}
+	// 属性だけを読む(書き込み中のファイルでも、共有の指定によらず開ける)
+	const std::wstring strPath = std::format( L"{}\\{}", folder, file );
+	HANDLE hFile = ::CreateFileW( strPath.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr );
+	if( INVALID_HANDLE_VALUE == hFile ){
+		return false;
+	}
+	BY_HANDLE_FILE_INFORMATION info{};
+	const bool bGotInfo = ::GetFileInformationByHandle( hFile, &info ) != FALSE;
+	::CloseHandle( hFile );
+	return bGotInfo
+		&& info.dwVolumeSerialNumber == stdoutFile.dwVolumeSerialNumber
+		&& ( ( static_cast<ULONGLONG>( info.nFileIndexHigh ) << 32 ) | info.nFileIndexLow ) == stdoutFile.nFileIndex;
+}
+
 } // namespace grep
 
 /*!
@@ -390,12 +531,14 @@ class CFileLoadOrWnd{
 	HWND m_hWnd;
 	int m_nLineCurrent;
 	int m_nLineNum;
+	std::optional<int> m_optMaxLineNum;	//!< 編集中のテキストを読む行数の上限(空なら今の行数まで)
 public:
-	CFileLoadOrWnd(const SEncodingConfig& encode, HWND hWnd)
+	CFileLoadOrWnd(const SEncodingConfig& encode, HWND hWnd, std::optional<int> optMaxLineNum = std::nullopt)
 		: m_cfl(encode)
 		, m_hWnd(hWnd)
 		, m_nLineCurrent(0)
 		, m_nLineNum(0)
+		, m_optMaxLineNum(optMaxLineNum)
 	{
 	}
 	~CFileLoadOrWnd() = default;
@@ -404,11 +547,12 @@ public:
 		if( m_hWnd ){
 			DWORD_PTR dwMsgResult = 0;
 			if( 0 == ::SendMessageTimeout(m_hWnd, MYWM_GETLINECOUNT, 0, 0, SMTO_NORMAL, 10000, &dwMsgResult) ){
-				// エラーかタイムアウト
-				throw CError_FileOpen();
+				// エラーかタイムアウト(理由は GetLastError() で取れる。タイムアウトなら ERROR_TIMEOUT)
+				throw CError_FileOpen( ::GetLastError() );
 			}
 			m_nLineCurrent = 0;
 			m_nLineNum = (int)dwMsgResult;
+			m_nLineNum = std::min( m_nLineNum, m_optMaxLineNum.value_or( m_nLineNum ) );
 			::SendMessageAny(m_hWnd, MYWM_GETFILEINFO, 0, 0);
 			const EditInfo* editInfo = &GetDllShareData().m_sWorkBuffer.m_EditInfo_MYWM_GETFILEINFO;
 			return editInfo->m_nCharCode;
@@ -456,7 +600,7 @@ public:
 		}
 		return m_cfl.GetFileSize();
 	}
-	int GetPercent(){
+	int GetPercent() const{
 		if( m_hWnd ){
 			return (int)(m_nLineCurrent * 100.0 / m_nLineNum);
 		}
@@ -485,6 +629,22 @@ ECallbackResult CGrepAgent::OnBeforeClose()
 			CEditWnd::getInstance()->GetHwnd(),
 			LS(STR_GREP_RUNNINNG)
 		);
+		return CALLBACK_INTERRUPT;
+	}
+	return CALLBACK_CONTINUE;
+}
+
+bool CGrepAgent::IsRunning()
+{
+	const auto pcGrepAgent = CEditApp::getInstance()->m_pcGrepAgent;
+	return pcGrepAgent && pcGrepAgent->m_bGrepRunning;
+}
+
+//! Grep の実行中は保存しない(途中までの結果がファイルになり、Grep モードも外れるため)
+ECallbackResult CGrepAgent::OnCheckSave([[maybe_unused]] SSaveInfo* pSaveInfo)
+{
+	if( m_bGrepRunning ){
+		TopInfoMessage( CEditWnd::getInstance()->GetHwnd(), LS(STR_GREP_RUNNINNG) );
 		return CALLBACK_INTERRUPT;
 	}
 	return CALLBACK_CONTINUE;
@@ -566,32 +726,38 @@ static bool AllFoldersExist( const std::vector<std::wstring>& vPaths )
 	} );
 }
 
-int GetHwndTitle(HWND& hWndTarget, CNativeW* pmemTitle, WCHAR* pszWindowName, WCHAR* pszWindowPath, const WCHAR* pszFile)
+//! Grep の対象ファイルの指定を、編集中のテキスト(:HWND:)の指定として読んだ結果
+enum class EGrepHwndTarget {
+	NotHwnd,	//!< :HWND: の指定ではない(ファイルを検索する)
+	Invalid,	//!< :HWND: の指定だが、対象のウィンドウが無い
+	Valid,		//!< :HWND: の指定で、対象のウィンドウがある
+};
+
+EGrepHwndTarget GetHwndTitle(HWND& hWndTarget, CNativeW* pmemTitle, WCHAR* pszWindowName, WCHAR* pszWindowPath, const WCHAR* pszFile)
 {
 	hWndTarget = nullptr;	//out引数をクリアする
 
 	constexpr auto& szTargetPrefix = L":HWND:";
 	constexpr auto cchTargetPrefix = int(std::size(szTargetPrefix)) - 1;
 	if( 0 != wcsncmp(pszFile, szTargetPrefix, cchTargetPrefix) ){
-		return 0; // ハンドルGrepではない
+		return EGrepHwndTarget::NotHwnd; // ハンドルGrepではない
 	}
 	if( 0 >= ::swscanf_s(pszFile + cchTargetPrefix, L"%zx", (size_t*)&hWndTarget) || !IsSakuraMainWindow(hWndTarget) ){
-		return -1; // ハンドルを読み取れなかった、または、対象ウインドウハンドルが存在しない
+		return EGrepHwndTarget::Invalid; // ハンドルを読み取れなかった、または、対象ウインドウハンドルが存在しない
 	}
 	if( pmemTitle ){
 		const wchar_t* p = L"Window:[";
 		pmemTitle->SetStringHoldBuffer(p, 8);
 	}
 	::SendMessageAny(hWndTarget, MYWM_GETFILEINFO, 0, 0);
-	EditInfo* editInfo = &(GetDllShareData().m_sWorkBuffer.m_EditInfo_MYWM_GETFILEINFO);
-	if( '\0' == editInfo->m_szPath[0] ){
+	if( EditInfo* editInfo = &(GetDllShareData().m_sWorkBuffer.m_EditInfo_MYWM_GETFILEINFO); '\0' == editInfo->m_szPath[0] ){
 		// Grepかアウトプットか無題
 		WCHAR szTitle[_MAX_PATH];
 		WCHAR szGrep[100];
 		editInfo->m_bIsModified = false;
 		const EditNode* node = CAppNodeManager::getInstance()->GetEditNode(hWndTarget);
 		if( nullptr == node ){
-			return -1; // 編集ウィンドウの一覧に無い(起動中・終了中のウィンドウなど)
+			return EGrepHwndTarget::Invalid; // 編集ウィンドウの一覧に無い(起動中・終了中のウィンドウなど)
 		}
 		WCHAR* pszTagName = szTitle;
 		if( editInfo->m_bIsGrep ){
@@ -618,9 +784,29 @@ int GetHwndTitle(HWND& hWndTarget, CNativeW* pmemTitle, WCHAR* pszWindowName, WC
 	if( pmemTitle ){
 		pmemTitle->AppendString(L"]");
 	}
-	return 1;
+	return EGrepHwndTarget::Valid;
 }
 
+
+/*!
+	@brief 編集中のテキスト(:HWND:)の Grep を始められないときの、エラーの文言を返す
+
+	@param[in]	eHwndTarget		GetHwndTitle() の戻り値
+	@param[in]	bGrepReplace	Grep 置換か
+	@return エラーの文言(改行は付かない)。始められるとき・:HWND: の指定でないときは nullptr
+*/
+static const wchar_t* GetHwndTargetError( EGrepHwndTarget eHwndTarget, bool bGrepReplace )
+{
+	if( EGrepHwndTarget::Invalid == eHwndTarget ){
+		return L"HWND handle error.";
+	}
+	// Grep 置換ダイアログと同じく、編集中のテキストの Grep 置換は受け付けない。
+	// 編集中のテキストは書き換えないので、検索だけをして「置換しました」と出すことになるため
+	if( EGrepHwndTarget::Valid == eHwndTarget && bGrepReplace ){
+		return LS(STR_DLGGREP_THISDOC_ERROR);	//L"対象ファイルに:HWND:は入力できません"
+	}
+	return nullptr;
+}
 
 /*! Grep実行
 
@@ -656,6 +842,7 @@ DWORD CGrepAgent::DoGrep(
 	}
 
 	this->m_bGrepRunning = true;
+	m_replacedFiles.clear();
 
 	int			nHitCount = 0;
 	//	Jun. 27, 2001 genta	正規表現ライブラリの差し替え
@@ -687,23 +874,22 @@ DWORD CGrepAgent::DoGrep(
 	// 戻るとき(例外で抜けるときも)に、上で変えた状態を戻す
 	grep::CGrepRunningRestorer cRestorer( this->m_bGrepRunning, pcViewDst );
 
+	// 文字コードセットの指定を確かめる(マクロ・コマンドラインからは値を確かめずに渡ってくる)
+	if( !grep::IsValidGrepCharSet( gi.nGrepCharSet ) ){
+		cRestorer.Restore();
+		ErrorMessage( pcViewDst->m_hwndParent, LS(STR_GREP_ERR_CHARSET), int(gi.nGrepCharSet) );
+		return 0;
+	}
+
 	// 置換後文字列の準備
 	CNativeW cmemReplace;
 	if( gi.bGrepReplace ){
 		if( gi.bGrepPaste ){
-			// 矩形・ラインモード貼り付けは未サポート
-			bool bColmnSelect;
-			bool bLineSelect = false;
-			if( !pcViewDst->MyGetClipboardData( cmemReplace, &bColmnSelect, GetDllShareData().m_Common.m_sEdit.m_bEnableLineModePaste? &bLineSelect: nullptr ) ){
+			// 行データ(行コピー)・矩形選択のデータには対応しない。どちらも普通のテキストとして置換する
+			if( !pcViewDst->MyGetClipboardData( cmemReplace ) ){
 				cRestorer.Restore();
 				ErrorMessage( pcViewDst->m_hwndParent, LS(STR_DLGREPLC_CLIPBOARD) );
 				return 0;
-			}
-			if( bLineSelect ){
-				int len = cmemReplace.GetStringLength();
-				if( cmemReplace[len - 1] != WCODE::CR && cmemReplace[len - 1] != WCODE::LF ){
-					cmemReplace.AppendString(pcViewDst->GetDocument()->m_cDocEditor.GetNewLineCode().GetValue2());
-				}
 			}
 			if( GetDllShareData().m_Common.m_sEdit.m_bConvertEOLPaste ){
 				CLogicInt len = cmemReplace.GetStringLength();
@@ -760,12 +946,6 @@ DWORD CGrepAgent::DoGrep(
 	}
 	auto pcProgress = optProgress.value_or( pcDlgRunning.get() );
 
-	//	2008.12.13 genta パターンが長すぎる場合は登録しない
-	//	(正規表現が途中で途切れると困るので)
-	//	2011.12.10 Moca 表示の際に...に切り捨てられるので登録するように
-	wcsncpy_s( CAppMode::getInstance()->m_szGrepKey, int(std::size(CAppMode::getInstance()->m_szGrepKey)), gi.cmGrepKey.GetStringPtr(), _TRUNCATE );
-	this->m_bGrepMode = true;
-
 	//	2007.07.22 genta
 	//	バージョン番号取得のため，処理を前の方へ移動した
 	CSearchStringPattern pattern;
@@ -797,18 +977,6 @@ DWORD CGrepAgent::DoGrep(
 		pcViewOutput = std::make_unique<grep::CGrepOutputToView>( pcViewDst, sGrepOption.bGrepStdout );
 	}
 	auto pcOutput = optOutput.value_or( pcViewOutput.get() );
-
-//2002.02.08 Grepアイコンも大きいアイコンと小さいアイコンを別々にする。
-	HICON	hIconBig, hIconSmall;
-	//	Dec, 2, 2002 genta アイコン読み込み方法変更
-	hIconBig   = GetAppIcon( G_AppInstance(), ICON_DEFAULT_GREP, FN_GREP_ICON, false );
-	hIconSmall = GetAppIcon( G_AppInstance(), ICON_DEFAULT_GREP, FN_GREP_ICON, true );
-
-	//	Sep. 10, 2002 genta
-	//	CEditWndに新設した関数を使うように
-	CEditWnd*	pCEditWnd = CEditWnd::getInstance();	//	Sep. 10, 2002 genta
-	pCEditWnd->SetWindowIcon( hIconSmall, ICON_SMALL );
-	pCEditWnd->SetWindowIcon( hIconBig, ICON_BIG );
 
 	CGrepExceptFileRegexps cExceptFileRegexps;	// 除外ファイル(正規表現)。cGrepEnumKeys の照合関数が参照するので先に宣言する
 	CGrepEnumKeys cGrepEnumKeys;
@@ -886,15 +1054,19 @@ DWORD CGrepAgent::DoGrep(
 	WCHAR szWindowName[_MAX_PATH];
 	WCHAR szWindowPath[_MAX_PATH];
 	{
-		int nHwndRet = GetHwndTitle(hWndTarget, &cmemWork, szWindowName, szWindowPath, gi.cmGrepFile.GetStringPtr());
-		if( -1 == nHwndRet ){
-			cmemMessage.AppendString(L"HWND handle error.\n");
+		const auto eHwndTarget = GetHwndTitle(hWndTarget, &cmemWork, szWindowName, szWindowPath, gi.cmGrepFile.GetStringPtr());
+		if( const wchar_t* pszHwndError = GetHwndTargetError( eHwndTarget, gi.bGrepReplace ) ){
+			cmemMessage.AppendString( pszHwndError );
+			cmemMessage.AppendString( L"\r\n" );
+			// Grep は始まらないので、エラーの行を足しても、文書の変更の有無は足す前のままにする
+			const bool bModified = pcViewDst->m_pcEditDoc->m_cDocEditor.IsModified();
 			if( sGrepOption.bGrepHeader ){
 				AppendResult( *pcOutput, cmemMessage );
 			}
 			cRestorer.Restore();
+			pcViewDst->m_pcEditDoc->m_cDocEditor.SetModified( bModified, true );
 			return 0;
-		}else if( 0 == nHwndRet ){
+		}else if( EGrepHwndTarget::NotHwnd == eHwndTarget ){
 			{
 				// 解析済みのファイルパターン配列を取得する
 				const auto& vecSearchFileKeys = cGrepEnumKeys.m_vecSearchFileKeys;
@@ -903,6 +1075,26 @@ DWORD CGrepAgent::DoGrep(
 			}
 		}
 	}
+	// ここまでの確認がすべて通ってから、Grep モードにする(エラーで戻るときは、ウィンドウの状態を変えない)
+
+	//	2008.12.13 genta パターンが長すぎる場合は登録しない
+	//	(正規表現が途中で途切れると困るので)
+	//	2011.12.10 Moca 表示の際に...に切り捨てられるので登録するように
+	wcsncpy_s( CAppMode::getInstance()->m_szGrepKey, int(std::size(CAppMode::getInstance()->m_szGrepKey)), gi.cmGrepKey.GetStringPtr(), _TRUNCATE );
+	this->m_bGrepMode = true;
+
+//2002.02.08 Grepアイコンも大きいアイコンと小さいアイコンを別々にする。
+	HICON	hIconBig, hIconSmall;
+	//	Dec, 2, 2002 genta アイコン読み込み方法変更
+	hIconBig   = GetAppIcon( G_AppInstance(), ICON_DEFAULT_GREP, FN_GREP_ICON, false );
+	hIconSmall = GetAppIcon( G_AppInstance(), ICON_DEFAULT_GREP, FN_GREP_ICON, true );
+
+	//	Sep. 10, 2002 genta
+	//	CEditWndに新設した関数を使うように
+	CEditWnd*	pCEditWnd = CEditWnd::getInstance();	//	Sep. 10, 2002 genta
+	pCEditWnd->SetWindowIcon( hIconSmall, ICON_SMALL );
+	pCEditWnd->SetWindowIcon( hIconBig, ICON_BIG );
+
 	cmemMessage.AppendString( LS( STR_GREP_SEARCH_TARGET ) );	//L"検索対象   "
 	cmemMessage += cmemWork;
 	cmemMessage.AppendString( L"\r\n" );
@@ -1002,14 +1194,18 @@ DWORD CGrepAgent::DoGrep(
 
 	cmemMessage.AppendString( L"\r\n\r\n" );
 	nWork = cmemMessage.GetStringLength();
-	pszWork = cmemMessage.GetStringPtr();
+
+	// 自分のウィンドウの編集中のテキストを検索するときは、見出しを足す前の行までを検索する。
+	// 結果のウィンドウで「編集中のテキストから検索」をすると、対象と出力先が同じ文書になり、
+	// これから足す見出し(検索キーを含む)を検索してしまうため(#1936)
+	const auto optTargetLineCount = grep::GetTargetLineCount( hWndTarget, CEditWnd::getInstance()->GetHwnd(), GetDocLineMgr() );
+
 //@@@ 2002.01.03 YAZAKI Grep直後はカーソルをGrep直前の位置に動かす
 	CLayoutInt tmp_PosY_Layout = pcViewDst->m_pcEditDoc->m_cLayoutMgr.GetLineCount();
 	if( 0 < nWork && sGrepOption.bGrepHeader ){
 		AppendResult( *pcOutput, cmemMessage );
 	}
 	cmemMessage._SetStringLength(0);
-	pszWork = nullptr;
 	
 	//	2007.07.22 genta バージョンを取得するために，
 	//	正規表現の初期化を上へ移動
@@ -1041,7 +1237,9 @@ DWORD CGrepAgent::DoGrep(
 
 	// 検索の条件と列挙の条件(全ファイル・全フォルダーで共通)
 	const SGrepSearchCond cond{ gi.cmGrepKey.GetStringPtr(), cmemReplace, gi.sGrepSearchOption, sGrepOption, pattern, vWorkerRegexps };
-	const SGrepEnumCond enumCond{ cGrepEnumKeys, cGrepExceptAbsFiles, cGrepExceptAbsFolders };
+	// -GOPT=U で標準出力をファイルに受けるときは、そのファイルを検索・置換しない(書いている結果を検索するため)
+	const auto optStdoutFile = grep::GetStdoutFile( sGrepOption.bGrepStdout );
+	const SGrepEnumCond enumCond{ cGrepEnumKeys, cGrepExceptAbsFiles, cGrepExceptAbsFolders, optStdoutFile };
 
 	int nGrepTreeResult = 0;
 
@@ -1064,7 +1262,7 @@ DWORD CGrepAgent::DoGrep(
 				(sGrepOption.bGrepSeparateFolder && sGrepOption.bGrepOutputBaseFolder ? L"" : szWindowPath),
 				(sGrepOption.bGrepSeparateFolder ? szWindowName : currentFile.c_str() + nPathLen)
 			};
-			int nTreeRet = DoGrepFile( cond, &cRegexp, out, hwnd, path );
+			int nTreeRet = DoGrepFile( cond, &cRegexp, out, hwnd, path, optTargetLineCount );
 			if( nTreeRet == -1 ){
 				nGrepTreeResult = -1;
 				break;
@@ -1078,7 +1276,7 @@ DWORD CGrepAgent::DoGrep(
 				CEditWnd::getInstance()->RedrawAllViews( pcViewDst );
 			cmemMessage.Clear();
 		}
-		nHitCount = nGrepTreeResult;
+		// 件数は DoGrepFile() が nHitCount に足している。中断しても(nGrepTreeResult が -1 でも)、見つけた数を返す
 	}else{
 		for( int nPath = 0; nPath < (int)vPaths.size(); nPath++ ){
 			SGrepOutput out{ pcOutput, pcProgress, &nHitCount, cmemMessage, cUnicodeBuffer };
@@ -1157,12 +1355,14 @@ DWORD CGrepAgent::DoGrep(
 	@param[in]	pszPath				検索するフォルダー
 	@param[in]	cGrepEnumKeys		検索対象ファイル・除外のパターン
 	@param[in]	cGrepExceptAbsFiles	除外ファイル(絶対パス)
+	@param[in]	optStdoutFile		標準出力を受けるファイル(-GOPT=U。対象にしない)
 	@return 対象ファイル(列挙した順)
 */
 std::vector<CGrepAgent::SGrepTargetFile> CGrepAgent::EnumerateGrepTargetFiles(
 	const WCHAR*		pszPath,
 	CGrepEnumKeys&		cGrepEnumKeys,
-	CGrepEnumFiles&		cGrepExceptAbsFiles
+	CGrepEnumFiles&		cGrepExceptAbsFiles,
+	const std::optional<grep::SGrepStdoutFile>&	optStdoutFile
 )
 {
 	CGrepEnumOptions cGrepEnumOptions;
@@ -1173,7 +1373,12 @@ std::vector<CGrepAgent::SGrepTargetFile> CGrepAgent::EnumerateGrepTargetFiles(
 	const int count = cGrepEnumFilterFiles.GetCount();
 	vFiles.reserve( count );
 	for( int i = 0; i < count; i++ ){
-		vFiles.emplace_back( cGrepEnumFilterFiles.GetFileName( i ), cGrepEnumFilterFiles.GetFileSize( i ) );
+		const WCHAR* pszFileName = cGrepEnumFilterFiles.GetFileName( i );
+		// 標準出力を受けるファイル(-GOPT=U)は、書いている結果を読むことになるので対象にしない
+		if( optStdoutFile && grep::IsStdoutFile( pszPath, pszFileName, *optStdoutFile ) ){
+			continue;
+		}
+		vFiles.emplace_back( pszFileName, cGrepEnumFilterFiles.GetFileSize( i ) );
 	}
 	return vFiles;
 }
@@ -1229,6 +1434,13 @@ int CGrepAgent::DoGrepFiles(
 	return 0;
 }
 
+//! Grep 置換が作るバックアップ(.skrold)・一時ファイル(.skrnew)の名前か(大文字・小文字は区別しない)
+static bool IsGrepReplaceWorkFile( const std::wstring& strFileName )
+{
+	const std::wstring strExt = std::filesystem::path( strFileName ).extension().wstring();
+	return 0 == _wcsicmp( strExt.c_str(), L".skrold" ) || 0 == _wcsicmp( strExt.c_str(), L".skrnew" );
+}
+
 /*!
 	@brief 対象ファイル 1 つを、このスレッドで検索する(Grep置換なら置換する)
 
@@ -1256,7 +1468,25 @@ int CGrepAgent::DoGrepTargetFile(
 	/* ファイル内の検索 */
 	const SGrepFilePath path{ lpFileName, currentFile.c_str(), folder.pszBasePath, folder.pszFolder, pszRelPath };
 	if( sGrepOption.bGrepReplace ){
-		return DoGrepReplaceFile( cond, pRegexp, out, path );
+		// バックアップを作るときは、バックアップを置換しない。*.* などで見つかった前回のバックアップを置換すると、元に戻せなくなる
+		if( sGrepOption.bGrepBackup && IsGrepReplaceWorkFile( target.strFileName ) ){
+			return 0;
+		}
+		// フォルダーを重ねて指定したときなどは、同じファイルが何度も見つかる。
+		// もう一度置換すると、置換後の内容を置換し、バックアップの置換前の内容も失うので、1 回の Grep で 1 回だけ置換する
+		const std::wstring strNormalPath = std::filesystem::path( currentFile ).lexically_normal().wstring();
+		if( m_replacedFiles.contains( strNormalPath ) ){
+			return 0;
+		}
+		const int nHitCountBefore = *out.pnHitCount;
+		const int nRet = DoGrepReplaceFile( cond, pRegexp, out, path );
+		if( nRet <= 0 ){
+			// 書き換えなかったファイル(中断・失敗)の一致は、置換した数に入れない
+			*out.pnHitCount = nHitCountBefore;
+			return nRet;
+		}
+		m_replacedFiles.insert( strNormalPath );
+		return nRet;
 	}
 	return DoGrepFile( cond, pRegexp, out, nullptr, path );
 }
@@ -1566,7 +1796,7 @@ int CGrepAgent::DoGrepTree(
 	/*
 	 * カレントフォルダーのファイルを探索する。
 	 */
-	if( const std::vector<SGrepTargetFile> vFiles = EnumerateGrepTargetFiles( pszPath, enumCond.cGrepEnumKeys, enumCond.cGrepExceptAbsFiles );
+	if( const std::vector<SGrepTargetFile> vFiles = EnumerateGrepTargetFiles( pszPath, enumCond.cGrepEnumKeys, enumCond.cGrepExceptAbsFiles, enumCond.optStdoutFile );
 		-1 == DoGrepFiles( cond, pRegexp, out, vFiles, pszPath, pszBasePath ) ){
 		goto cancel_return;
 	}
@@ -1627,7 +1857,8 @@ int CGrepAgent::DoGrepFile(
 	CBregexp*				pRegexp,			//!< [in] 正規表現コンパイルデータ。既にコンパイルされている必要がある
 	SGrepOutput&			out,				//!< [i/o] 結果の出力先と出力の状態
 	HWND					hWndTarget,			//!< [in] 対象Windows(NULLでファイル)
-	const SGrepFilePath&	path				//!< [in] 検索するファイルの名前とパス
+	const SGrepFilePath&	path,				//!< [in] 検索するファイルの名前とパス
+	std::optional<int>		optTargetLineCount	//!< [in] 編集中のテキストを読む行数の上限(空なら今の行数まで)
 )
 {
 	// 構造体にまとめた引数を、本体で使ってきた名前で受ける(置換後文字列は使わない)
@@ -1643,7 +1874,7 @@ int CGrepAgent::DoGrepFile(
 	if( !CDocTypeManager().GetTypeConfigMini( CDocTypeManager().GetDocumentTypeOfPath( pszFile ), &type ) ){
 		return -1;
 	}
-	CFileLoadOrWnd	cfl( type->m_encoding, hWndTarget );	// 2012/12/18 Uchi 検査するファイルのデフォルトの文字コードを取得する様に
+	CFileLoadOrWnd	cfl( type->m_encoding, hWndTarget, optTargetLineCount );	// 2012/12/18 Uchi 検査するファイルのデフォルトの文字コードを取得する様に
 	int		nOldPercent = 0;
 
 	auto nKeyLen = int(wcslen(pszKey));
@@ -1666,8 +1897,14 @@ int CGrepAgent::DoGrepFile(
 			// 判別エラーでもファイル数にカウントするため
 			// ファイルの日本語コードセット判別
 			// 2014.06.19 Moca ファイル名のタイプ別のm_encodingに変更
-			CCodeMediator cmediator( type->m_encoding );
-			nCharCode = cmediator.CheckKanjiCodeOfFile( pszFullPath );
+			// 検索するときと同じく、CFileLoadOrWnd で判別する(判別に使う長さが揃い、:HWND: ならウィンドウの文字コードになる)
+			try{
+				nCharCode = cfl.FileOpen( pszFullPath, true, CODE_AUTODETECT, GetDllShareData().m_Common.m_sFile.GetAutoMIMEdecode() );
+				cfl.FileClose();
+			}
+			catch( const CError_FileOpen& ){
+				nCharCode = CODE_ERROR;
+			}
 			if( !IsValidCodeOrCPType(nCharCode) ){
 				pszCodeName = L"  [(DetectError)]";
 			}else{
@@ -1845,10 +2082,9 @@ int CGrepAgent::DoGrepFile(
 		// ファイルを明示的に閉じるが、ここで閉じないときはデストラクタで閉じている
 		cfl.FileClose();
 	} // try
-	catch( const CError_FileOpen& ){
-		CNativeW str(LS(STR_GREP_ERR_FILEOPEN));
-		str.Replace(L"%s", pszFullPath);
-		cmemMessage.AppendNativeData( str );
+	catch( const CError_FileOpen& ex ){
+		const std::wstring strLine = grep::FormatFileOpenError( pszFullPath, ex.ErrorCode() );
+		cmemMessage.AppendString( strLine.c_str(), strLine.length() );
 		return 0;
 	}
 	catch( const CError_FileRead& ){
@@ -1866,6 +2102,20 @@ public:
 	virtual ~CError_WriteFileOpen(){}
 };
 
+/*!
+	@brief ファイルをサクラエディタのウィンドウで開いていて、未保存の変更があるか
+
+	答えないウィンドウ(応答なし)は、開いていないものとして扱う(IsPathOpened() の動き)。
+*/
+static bool IsModifiedInEditWindow( LPCWSTR pszPath )
+{
+	if( HWND hwndOwner = nullptr; !CShareData::getInstance()->IsPathOpened( pszPath, &hwndOwner ) ){
+		return false;
+	}
+	// IsPathOpened() が見つけたウィンドウの情報が、共有のワークバッファーに残っている
+	return GetDllShareData().m_sWorkBuffer.m_EditInfo_MYWM_GETFILEINFO.m_bIsModified;
+}
+
 class CWriteData{
 public:
 	CWriteData(int& hit, LPCWSTR name_, ECodeType code_, bool bBom_, bool bOldSave_, CNativeW& message)
@@ -1881,22 +2131,39 @@ public:
 	{
 		name += L".skrnew";
 	}
-	void AppendBuffer(const CNativeW& strLine)
+	/*!
+		@brief 1 行を書き出す。一致がまだ無ければ、書き出さずにためる
+		@param[in] strLine	置換後の行
+		@param[in] pRawLine	置換しなかった行の、元のファイルのバイト列。文字コードを変換し直さずに、このまま書く。
+							置換した行か、元のバイト列が分からないときは nullptr(strLine を変換して書く)
+	*/
+	void AppendLine(const CNativeW& strLine, const CMemory* pRawLine)
 	{
-		if( !out ){
-			bufferSize += strLine.GetStringLength();
-			buffer.push_back(strLine);
-			// 10MB 以上だったら出力してしまう
-			if( 0xa00000 <= bufferSize ){
-				OutputHead();
-			}
+		CMemory line;
+		if( pRawLine ){
+			line = *pRawLine;
 		}else{
-			Output(strLine);
+			// 場合によっては改行ごとではないので、JIS/UTF-7での出力が一定でない可能性あり
+			pcCodeBase->UnicodeToCode(strLine, &line);
+		}
+		if( out ){
+			Output(line);
+			return;
+		}
+		bufferSize += line.GetRawLength();
+		buffer.push_back(std::move(line));
+		// 10MB 以上だったら出力してしまう
+		if( 0xa00000 <= bufferSize ){
+			OutputHead();
 		}
 	}
 	void OutputHead()
 	{
 		if( !out ){
+			// 同じ名前のファイルが既にあれば、この Grep 置換で作ったものではないので、上書きしない
+			if( fexist( name ) ){
+				throw CError_WriteFileOpen();
+			}
 			try{
 				out = new CBinaryOutputStream(name.c_str(), true);
 			}catch( const CError_FileOpen& ){
@@ -1907,55 +2174,63 @@ public:
 				pcCodeBase->GetBom(&cBom);
 				out->Write(cBom.GetRawPtr(), cBom.GetRawLength());
 			}
-			for(size_t i = 0; i < buffer.size(); i++){
-				Output(buffer[i]);
+			for( const auto& line : buffer ){
+				Output(line);
 			}
-			buffer.clear();
-			std::deque<CNativeW>().swap(buffer);
+			std::deque<CMemory>().swap(buffer);
 		}
 	}
-	void Output(const CNativeW& strLine)
+	void Output(const CMemory& line)
 	{
-		CMemory dest;
-		pcCodeBase->UnicodeToCode(strLine, &dest);
-		// 場合によっては改行ごとではないので、JIS/UTF-7での出力が一定でない可能性あり
-		out->Write(dest.GetRawPtr(), dest.GetRawLength());
+		out->Write(line.GetRawPtr(), line.GetRawLength());
 	}
-	void Close()
+	/*!
+		@brief 一時ファイルを閉じ、元のファイルと置き換える
+		@retval true	置き換えた(一致が無く、置き換えなくてよいときも)
+		@retval false	置き換えられなかった(メッセージを足した)
+	*/
+	bool Close()
 	{
 		if( nHitCount && out ){
+			// 閉じるときに書き出す残りが書けないと、途中までの内容で元のファイルを置き換えてしまうので、先に書き出して確かめる。
+			// 例外で抜けると、デストラクターが一時ファイルを消す
+			if( 0 != ::fflush( out->GetFp() ) ){
+				throw CError_FileWrite();
+			}
 			out->Close();
 			delete out;
 			out = nullptr;
-			if( bOldSave ){
-				std::wstring oldFile = fileName;
-				oldFile += L".skrold";
-				if( fexist(oldFile.c_str()) ){
-					if( FALSE == ::DeleteFile( oldFile.c_str() ) ){
-						memMessage.AppendString( LS(STR_GREP_REP_ERR_DELETE) );
-						memMessage.AppendStringF( L"[%s]\r\n", oldFile.c_str());
-						return;
-					}
-				}
-				if( FALSE == ::MoveFile( fileName, oldFile.c_str() ) ){
-					memMessage.AppendString( LS(STR_GREP_REP_ERR_REPLACE) );
-					memMessage.AppendStringF( L"[%s]\r\n", oldFile.c_str());
-					return;
-				}
-			}else{
-				if( FALSE == ::DeleteFile( fileName ) ){
-					memMessage.AppendString( LS(STR_GREP_REP_ERR_DELETE) );
-					memMessage.AppendStringF( L"[%s]\r\n", fileName );
-					return;
-				}
+			// 元のファイルか書き出したファイルが無ければ、置き換えを呼ばない
+			const std::filesystem::path path{ fileName };
+			if( !fexist( path ) || !fexist( name ) ){
+				AppendReplaceError();
+				return false;
 			}
-			if( FALSE == ::MoveFile( name.c_str(), fileName ) ){
-				memMessage.AppendString( LS(STR_GREP_REP_ERR_REPLACE) );
-				memMessage.AppendStringF( L"[%s]\r\n", fileName );
-				return;
+			// ほかのウィンドウに未保存の変更があれば、置き換えない。
+			// 置き換えると、後でそのウィンドウから保存したときに、置換の結果が失われる
+			if( IsModifiedInEditWindow( fileName ) ){
+				AppendReplaceError( STR_GREP_REP_ERR_MODIFIED );
+				::DeleteFile( name.c_str() );
+				return false;
+			}
+			// バックアップは元のファイルと同じフォルダーに作る。ラッパーにはファイル名だけを渡す(既にあれば置き換わる)
+			std::optional<std::wstring> backupName;
+			if( bOldSave ){
+				backupName = path.filename().wstring() + L".skrold";
+			}
+			try{
+				cxx::ReplaceFileW( fileName, name, backupName );
+			}catch( const std::system_error& ){
+				AppendReplaceError();	// API が置き換えに失敗した
+				// 元の名前のファイルが残っていれば、書き出したファイルは要らないので消す。
+				// 元の名前のファイルが無くなったときは、置換後の内容がここにしか無いので残す
+				if( fexist( path ) ){
+					::DeleteFile( name.c_str() );
+				}
+				return false;
 			}
 		}
-		return;
+		return true;
 	}
 	~CWriteData()
 	{
@@ -1967,20 +2242,41 @@ public:
 		}
 	}
 private:
+	//! 置き換えなかったことを、理由の文言とファイルのパスで結果に出す
+	void AppendReplaceError( UINT nMessageId = STR_GREP_REP_ERR_REPLACE )
+	{
+		memMessage.AppendString( LS(nMessageId) );
+		memMessage.AppendStringF( L"[%s]\r\n", fileName );
+	}
+
 	int& nHitCount;
 	LPCWSTR fileName;
 	std::wstring name;
 	bool bBom;
 	bool bOldSave;
-	size_t bufferSize;
-	std::deque<CNativeW> buffer;
+	size_t bufferSize;			//!< ためた行の合計のバイト数
+	std::deque<CMemory> buffer;	//!< 最初の一致より前の行(書き出すバイト列)
 	CBinaryOutputStream* out;
 	std::unique_ptr<CCodeBase> pcCodeBase;
 	CNativeW&	memMessage;
 };
 
+//! 一時ファイル(.skrnew)に書き込めなかったことを結果に足す
+static void AppendFileWriteError( CNativeW& cmemMessage, const std::wstring& strFullPath )
+{
+	const std::wstring file = strFullPath + L".skrnew";
+	CNativeW str(LS(STR_GREP_ERR_FILEWRITE));
+	str.Replace(L"%s", file.c_str());
+	cmemMessage.AppendNativeData( str );
+}
+
 /*!
 	Grep置換実行
+
+	@retval -1	中断した(ファイルは書き換えていない)
+	@retval 0	書き換えなかった(一致が無い・開けない・書き込めない・置き換えられない)
+	@return 上のほかは、書き換えたファイルの中で置換した数
+
 	@date 2013.06.12 Moca 新規作成
 */
 int CGrepAgent::DoGrepReplaceFile(
@@ -2031,7 +2327,6 @@ int CGrepAgent::DoGrepReplaceFile(
 		if( pProgress->IsCancelRequested() ){
 			return -1;
 		}
-		int nOutputHitCount = 0;
 		CGrepResultWriter cResultWriter(
 			cmemMessage, sGrepOption,
 			{ .pszFullPath = pszFullPath, .pszBaseFolder = pszBaseFolder, .pszFolder = pszFolder, .pszRelPath = pszRelPath, .pszCodeName = pszCodeName },
@@ -2060,9 +2355,15 @@ int CGrepAgent::DoGrepReplaceFile(
 				// 2002/08/30 Moca 進行状態を表示する(5MB以上)
 				if( 5000000 < cfl.GetFileSize() ){
 					grep::ShowReadPercent( pProgress, pszFile, cfl.GetPercent(), nOldPercent );
+				}else{
+					pProgress->SetFileName( pszFile );
 				}
+				// Grep(DoGrepFile())と同じく、ヒット数とフォルダーも表示する
+				pProgress->SetHitCount( *pnHitCount );
+				pProgress->SetFolder( pszFolder );
 			}
 			cOutBuffer.SetString( L"", 0 );
+			const int nHitCountBefore = nHitCount;	// この行より前で置換した数
 			bool bOutput = true;
 			if( sGrepOption.bGrepOutputFileOnly && 1 <= nHitCount ){
 				bOutput = false;
@@ -2121,12 +2422,12 @@ int CGrepAgent::DoGrepReplaceFile(
 					cOutBuffer.AppendString( &pLine[nCopyFrom], nLineLen - nCopyFrom );
 				}
 			}
-			output.AppendBuffer(cOutBuffer);
+			// 置換しなかった行は、元のバイト列のまま書く
+			output.AppendLine( cOutBuffer, nHitCount == nHitCountBefore ? cfl.GetRawLine() : nullptr );
 
 			if( 0 < cmemMessage.GetStringLength() &&
 				(::GetTickCount64() - m_lastAddTailTime > ADDTAIL_INTERVAL_MILLISEC)
 			){
-				nOutputHitCount = nHitCount;
 				AppendResult( *pOutput, cmemMessage );
 				cmemMessage._SetStringLength(0);
 			}
@@ -2134,25 +2435,28 @@ int CGrepAgent::DoGrepReplaceFile(
 
 		// ファイルを明示的に閉じるが、ここで閉じないときはデストラクタで閉じている
 		cfl.FileClose();
-		output.Close();
+		if( !output.Close() ){
+			return 0;
+		}
 	} // try
-	catch( const CError_FileOpen& ){
-		CNativeW str(LS(STR_GREP_ERR_FILEOPEN));
-		str.Replace(L"%s", pszFullPath);
-		cmemMessage.AppendNativeData( str );
+	catch( const CError_FileOpen& ex ){
+		const std::wstring strLine = grep::FormatFileOpenError( pszFullPath, ex.ErrorCode() );
+		cmemMessage.AppendString( strLine.c_str(), strLine.length() );
 		return 0;
 	}
 	catch( const CError_FileRead& ){
 		CNativeW str(LS(STR_GREP_ERR_FILEREAD));
 		str.Replace(L"%s", pszFullPath);
 		cmemMessage.AppendNativeData( str );
+		return 0;
 	}
 	catch( const CError_WriteFileOpen& ){
-		std::wstring file = pszFullPath;
-		file += L".skrnew";
-		CNativeW str(LS(STR_GREP_ERR_FILEWRITE));
-		str.Replace(L"%s", file.c_str());
-		cmemMessage.AppendNativeData( str );
+		AppendFileWriteError( cmemMessage, pszFullPath );
+		return 0;
+	}
+	catch( const CError_FileWrite& ){
+		AppendFileWriteError( cmemMessage, pszFullPath );
+		return 0;
 	} // 例外処理終わり
 
 	return nHitCount;

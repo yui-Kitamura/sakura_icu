@@ -2391,6 +2391,8 @@ BEGIN
     F_CUT_LINE              "Cut entire line"
     F_DELETE_LINE           "Delete entire line"
     F_DUPLICATELINE         "Duplicate line"
+    F_MOVELINE_UP           "Move line up"
+    F_MOVELINE_DOWN         "Move line down"
 END
 
 STRINGTABLE
@@ -3527,8 +3529,11 @@ BEGIN
     STR_GREP_ERR_ENUMKEYS0  "(Unknown)"
     STR_GREP_ERR_ENUMKEYS1  "You can not use a wild card in the folder of the file specified."
     STR_GREP_ERR_ENUMKEYS2  "You can not use the full path in the file specification."
+    STR_GREP_ERR_CHARSET    "The character code set is not valid. (%d)"
     STR_GREP_ERR_EXCLUDE_REGEXP "The regular expression in Exclude file is invalid."
     STR_GREP_ERR_FILEOPEN   "file open error [%s]\r\n"
+    STR_GREP_THISTEXT_NOT_RECORDED "Grep in the current text is not recorded in the key macro."
+    STR_GREP_PASTE_LINECOPY "Line-copied data cannot be pasted in Grep Replace."
 END
 
 STRINGTABLE
@@ -3538,6 +3543,7 @@ BEGIN
     STR_GREP_REPLACE_COUNT  "%d items replaced.\r\n"
     STR_GREP_REP_ERR_DELETE "failed file delete."
     STR_GREP_REP_ERR_REPLACE "failed file replace."
+    STR_GREP_REP_ERR_MODIFIED "not replaced: another window has unsaved changes."
     STR_GREP_ERR_FILEWRITE  "file write error [%s]\r\n"
     STR_ERR_DLGMACRO17      "Grep Replace To is not defined."
     STR_FILETREE_FROM_COMMON "Setting: Common"

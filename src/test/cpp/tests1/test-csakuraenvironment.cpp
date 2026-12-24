@@ -38,6 +38,7 @@
 #include "window/EditorTestSuite.hpp"
 #include "util/os/MockBcrypt.hpp"
 #include "util/os/MockKernel32.hpp"
+#include "util/os/MockOle32.hpp"
 #include "util/os/MockUser32.hpp"
 
 #include <fstream>
@@ -358,7 +359,7 @@ TEST_F(CSakuraEnvironmentTest, GetDlgInitialDir001)
 TEST_F(CSakuraEnvironmentTest, ResolvePath001)
 {
 	// OLEを初期化する
-	const auto pcOleInit = std::make_unique<cxx::COleInit>();
+	const auto pcOleInit = std::make_unique<cxx::OleInit>();
 
 	// ショートカットのターゲットとなるファイルを作成する
 	const auto target = GetTempFilePathWithExt(L"lnk", L"txt");
@@ -492,6 +493,15 @@ TEST(CRecentImp, TextToDataType002)
 	EXPECT_FALSE(recent.TextToDataType(nullptr, L"text"));
 }
 
+TEST(CAppExitException, test101)
+{
+	EXPECT_THAT(([] {
+			throw CAppExitException();
+		}),
+		ThrowsMessage<CAppExitException>(Eq("CAppExitException"))
+	);
+}
+
 /*!
  * Kernel32のAPI呼出テスト
  */
@@ -573,6 +583,51 @@ TEST_F(Kernel32, CControlTrayOpenNewEditor101)
 	auto additionalOpts = std::wstring(1024, L'a');
 
 	EXPECT_FALSE(CControlTray::OpenNewEditor(nullptr, HWND(nullptr), sLoadInfo, additionalOpts.c_str()));
+}
+
+/*!
+ * 入りきらない長さの追加オプションは、引数に分けずにレスポンスファイルで渡す(#2889)
+ *
+ * 引用符で囲んだ長い引数を分けようとすると、SplitLegacyCommandLine() の正規表現の再帰でスタックが足りなくなる。
+ */
+TEST_F(Kernel32, CControlTrayOpenNewEditor103)
+{
+	// デフォルト処理を呼んで成功させる
+	EXPECT_CALL(*pKernel32, GetModuleFileNameW(_, _, _))
+		.WillRepeatedly(testing::DoDefault());
+
+	// デフォルト処理を呼んで成功させる
+	EXPECT_CALL(*pKernel32, FindResourceG(_, _, _))
+		.WillRepeatedly(testing::DoDefault());
+
+	// デフォルト処理を呼んで成功させる
+	EXPECT_CALL(*pKernel32, LoadResource(_, _))
+		.WillRepeatedly(testing::DoDefault());
+
+	// デフォルト処理を呼んで成功させる
+	EXPECT_CALL(*pKernel32, SizeofResource(_, _))
+		.WillRepeatedly(testing::DoDefault());
+
+	// デフォルト処理を呼んで成功させる
+	EXPECT_CALL(*pKernel32, LockResource(_))
+		.WillRepeatedly(testing::DoDefault());
+
+	// プロセス起動は失敗させ、渡されたコマンドラインを取っておく
+	std::wstring commandLine;
+	EXPECT_CALL(*pKernel32, CreateProcessW(_, _, _, _, _, _, _, _, _, _))
+		.WillOnce([&commandLine](LPCWSTR, LPWSTR lpCommandLine, auto...) {
+			commandLine = lpCommandLine;
+			return FALSE;
+		});
+
+	SLoadInfo sLoadInfo;
+
+	// Grep の除外を足した -GFILE のような、引用符で囲んだ長い引数
+	const auto additionalOpts = std::format(LR"(-GREPMODE -GKEY="a" -GFILE="{}")", std::wstring(20000, L'a'));
+
+	EXPECT_FALSE(CControlTray::OpenNewEditor(nullptr, HWND(nullptr), sLoadInfo, additionalOpts.c_str()));
+	EXPECT_THAT(commandLine, ::testing::HasSubstr(L"-@="));
+	EXPECT_THAT(commandLine, ::testing::Not(::testing::HasSubstr(L"-GFILE=")));
 }
 
 TEST_F(Kernel32, CControlTrayOpenNewEditor102)
@@ -1491,6 +1546,129 @@ TEST_F(Kernel32, OpenExisting103)
 }
 
 /*!
+ * Ole32のAPI呼出テスト
+ */
+struct Ole32 : public ::testing::Test {
+	using Target = ::Ole32;
+
+	void SetUp() override
+	{
+		Target::setInstance<MockOle32>();
+		pOle32 = static_cast<MockOle32*>(Target::getInstance());
+	}
+
+	void TearDown() override
+	{
+		Target::resetInstance();
+	}
+
+	MockOle32* pOle32 = nullptr;
+};
+
+/*!
+ * クリップボード取得
+ */
+TEST_F(Ole32, OleGetClipboard001)
+{
+	const auto data = CDataObject::make_instance(L"テスト\r\nテスト", false);	// 通常のテキスｔ
+
+	EXPECT_CALL(*pOle32, OleGetClipboard(_))
+		.WillOnce(Return(CLIPBRD_E_CANT_OPEN))
+		.WillOnce(Invoke([&data] (
+			LPDATAOBJECT* ppDataObject
+		)
+		{
+			*ppDataObject = data;
+
+			data->AddRef();
+
+			return S_OK;
+		}));
+
+	const auto copiedText = CClipboard::GetOleDataObject();
+	EXPECT_THAT(copiedText, NotNull());
+}
+
+/*!
+ * クリップボード取得(リトライオーバー)
+ */
+TEST_F(Ole32, OleGetClipboard101)
+{
+	EXPECT_CALL(*pOle32, OleGetClipboard(_))
+		.Times(CClipboard::CLIPBOARD_RETRY_COUNT)
+		.WillRepeatedly(Return(CLIPBRD_E_CANT_OPEN));
+
+	EXPECT_THAT(([] {
+			CClipboard::GetOleDataObject();
+		}),
+		ThrowsMessage<std::system_error>(StartsWith("OleGetClipboard() failed"))
+	);
+}
+
+/*!
+ * クリップボード取得
+ */
+TEST_F(Ole32, OleGetClipboard102)
+{
+	Target::resetInstance();
+
+	auto oleInit = cxx::OleInit();
+	EXPECT_TRUE(oleInit);
+
+	EXPECT_NO_THROW(CClipboard::GetOleDataObject());
+}
+
+/*!
+ * クリップボード設定
+ */
+TEST_F(Ole32, OleSetClipboard001)
+{
+	EXPECT_CALL(*pOle32, OleSetClipboard(_))
+		.WillOnce(Return(CLIPBRD_E_CANT_OPEN))
+		.WillOnce(Invoke([] (
+			LPDATAOBJECT
+		)
+		{
+			return S_OK;
+		}));
+
+	const auto data = CDataObject::make_instance(L"テスト\r\nテスト", false);	// 通常のテキスｔ
+	CClipboard::SetOleDataObject(data);
+}
+
+/*!
+ * クリップボード設定(リトライオーバー)
+ */
+TEST_F(Ole32, OleSetClipboard101)
+{
+	const auto data = CDataObject::make_instance(L"テスト\r\nテスト", false);	// 通常のテキスｔ
+
+	EXPECT_CALL(*pOle32, OleSetClipboard(_))
+		.Times(CClipboard::CLIPBOARD_RETRY_COUNT)
+		.WillRepeatedly(Return(CLIPBRD_E_CANT_OPEN));
+
+	EXPECT_THAT(([&data] {
+			CClipboard::SetOleDataObject(data);
+		}),
+		ThrowsMessage<std::system_error>(StartsWith("OleSetClipboard() failed"))
+	);
+}
+
+/*!
+ * クリップボード設定
+ */
+TEST_F(Ole32, OleSetClipboard102)
+{
+	Target::resetInstance();
+
+	auto oleInit = cxx::OleInit();
+	EXPECT_TRUE(oleInit);
+
+	// 呼ぶだけ
+	Target::getInstance()->OleSetClipboard(nullptr);
+}
+
+/*!
  * User32のAPI呼出テスト
  */
 struct User32 : public ::testing::Test {
@@ -1544,7 +1722,10 @@ TEST_F(User32, MsgWaitForMultipleObjects101)
 
 TEST_F(User32, TrackPopupMenu001)
 {
-	Target::getInstance()->TrackPopupMenu(
+	EXPECT_CALL(*pUser32, TrackPopupMenu(_, _, _, _, _, _, _))
+		.WillOnce(testing::DoDefault());
+
+	EXPECT_FALSE(Target::getInstance()->TrackPopupMenu(
 		HMENU(nullptr),
 		0,
 		0,
@@ -1552,7 +1733,7 @@ TEST_F(User32, TrackPopupMenu001)
 		0,
 		nullptr,
 		nullptr
-	);
+	));
 }
 
 /*!

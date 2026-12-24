@@ -642,19 +642,22 @@ TEST_P(WinMainTest, runEditorProcess)
 		L"ChgmodINS();"sv,
 
 		L"GoFileTop();"sv,
-		L"SearchNext('3');"sv,			// 検索(呼ぶだけ)
+		L"SearchNext('3', 0x1000);"sv,			// 検索(呼ぶだけ)
 		L"GoFileEnd();"sv,
-		L"SearchPrev('3');"sv,			// 検索(呼ぶだけ)
+		L"SearchPrev('3', 0x1000);"sv,			// 検索(呼ぶだけ)
 
 		L"GoFileTop();"sv,
 		// ↓コマンドライン経由なので日本語入れると危険！
-		L"Replace('3', 'threeeee');"sv,	// 置換(呼ぶだけ)
+		L"Replace('3', 'threeeee', 0x1000);"sv,	// 置換(呼ぶだけ)
 		L"Undo();"sv,
 		L"Redo();"sv,
 		L"Undo();"sv,
 
 		// ↓コマンドライン経由なので日本語入れると危険！
-		L"ReplaceAll('3', 'threeee');"sv,	// すべて置換(呼ぶだけ)
+		L"ReplaceAll('3', 'threeee', 0x1000);"sv,	// すべて置換(呼ぶだけ)
+		L"Undo();"sv,
+
+		L"InsText('test');"sv,
 		L"Undo();"sv,
 
 		// OLEクリップボード
@@ -686,6 +689,36 @@ TEST_P(WinMainTest, runEditorProcess)
 		L"SetFontSize(0, -1, 2);"sv,	// 相対指定 - これ以上縮小できない
 		L"SetFontSize(100, 0, 2);"sv,	// 元に戻す
 		// フォントサイズ設定のテスト(ここまで)
+
+		// 呼ぶだけ
+		L"GetFilename();"sv,
+		L"GetSaveFilename();"sv,
+		L"GetSelectedString();"sv,
+		L"IsTextSelected();"sv,
+		L"GetSelectLineFrom();"sv,
+		L"GetSelectColmFrom();"sv,
+		L"GetSelectColumnFrom();"sv,
+		L"GetSelectLineTo();"sv,
+		L"GetSelectColmTo();"sv,
+		L"GetSelectColumnTo();"sv,
+		L"IsInsMode();"sv,
+		L"GetCharCode();"sv,
+		L"GetLineCode();"sv,
+		L"IsPossibleUndo();"sv,
+		L"IsPossibleRedo();"sv,
+		L"IsCurTypeExt('.txt');"sv,
+		L"IsSameTypeExt('.txt', '.txt');"sv,
+		L"CompareVersion('2.4', '2.3');"sv,
+		L"GetDrawSwitch();"sv,
+		L"IsShownStatus();"sv,
+		L"GetStrWidth('test');"sv,
+		L"GetStrLayoutLength('test');"sv,
+		L"GetDefaultCharLength();"sv,
+		L"GetViewLines();"sv,
+		L"GetViewColumns();"sv,
+		L"GetViewTop();"sv,
+
+		L"Jump(2);"sv,
 
 		L"ExitAll();"sv		//NOTE: このコマンドにより、エディタプロセスは起動された直後に終了する。
 	};
@@ -1418,13 +1451,19 @@ TEST_F(WinMainFuncTest, CreateEditorProcess112)
 		}));
 
 	// エディタプロセスを起動する
-	const auto process = CProcessFactory().CreateInstance(LR"(-PROF="")");
+	auto process = CProcessFactory().CreateInstance(LR"(-PROF="")");
 
 	EXPECT_THAT(([&process] {
 			process->InitializeProcess(SW_SHOWDEFAULT);
 		}),
 		ThrowsMessage<basis::initialization_error>(StartsWith("異なるバージョンの"))
 	);
+
+	// エディタープロセスによって確保されたリソースを解放する
+	process = nullptr;
+
+	// 後続テストに影響させないよう一旦コントロールプロセスを終了する
+	testing::TerminateControlProcess(GetProfileName());
 }
 
 /*!
@@ -1519,8 +1558,12 @@ TEST_F(WinMainFuncTest, DISABLED_CreateEditorProcess120)	// 安定しないの�
  * @brief WinMainを起動してみるテスト
  *  プログラムが起動する正常ルートに潜む障害を検出するためのもの。
  *  Grepを実行する。
+ *
+ * コマンドラインからGrepを実行するテストは別に存在している。
+ * このケースの確認事項が網羅されているか検証できてないので
+ * とりあえず削除せず残しておくが、おそらく既に不要なテストケース。
  */
-TEST_F(WinMainFuncTest, DoGrep001)
+TEST_F(WinMainFuncTest, DISABLED_DoGrep001)	//CIでの実行が安定しないため無効化する
 {
 	// コントロールプロセスに終了指示を出して終了を待つ
 	testing::TerminateControlProcess(L"");

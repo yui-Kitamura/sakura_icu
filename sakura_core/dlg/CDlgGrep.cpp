@@ -183,41 +183,46 @@ BOOL CDlgGrep::OnCbnDropDown( HWND hwndCtl, int wID )
 	switch( wID ){
 	case IDC_COMBO_TEXT:
 		if ( ::SendMessage(hwndCtl, CB_GETCOUNT, 0L, 0L) == 0) {
-			int nSize = m_pShareData->m_sSearchKeywords.m_aSearchKeys.size();
+			const CRecentSearch searchKeys{};
+			const auto nSize = searchKeys.GetItemCount();
 			for( int i = 0; i < nSize; ++i ){
-				ApiWrap::Combo_AddString( hwndCtl, m_pShareData->m_sSearchKeywords.m_aSearchKeys[i] );
+				ApiWrap::Combo_AddString(hwndCtl, searchKeys.GetItemText(i));
 			}
 		}
 		break;
 	case IDC_COMBO_FILE:
 		if ( ::SendMessage(hwndCtl, CB_GETCOUNT, 0L, 0L) == 0) {
-			int nSize = m_pShareData->m_sSearchKeywords.m_aGrepFiles.size();
+			const CRecentGrepFile grepFiles{};
+			const auto nSize = grepFiles.GetItemCount();
 			for( int i = 0; i < nSize; ++i ){
-				ApiWrap::Combo_AddString( hwndCtl, m_pShareData->m_sSearchKeywords.m_aGrepFiles[i] );
+				ApiWrap::Combo_AddString( hwndCtl, grepFiles.GetItemText(i) );
 			}
 		}
 		break;
 	case IDC_COMBO_FOLDER:
 		if ( ::SendMessage(hwndCtl, CB_GETCOUNT, 0L, 0L) == 0) {
-			int nSize = m_pShareData->m_sSearchKeywords.m_aGrepFolders.size();
+			const CRecentGrepFolder grepFolders{};
+			const auto nSize = grepFolders.GetItemCount();
 			for( int i = 0; i < nSize; ++i ){
-				ApiWrap::Combo_AddString( hwndCtl, m_pShareData->m_sSearchKeywords.m_aGrepFolders[i] );
+				ApiWrap::Combo_AddString( hwndCtl, grepFolders.GetItemText(i) );
 			}
 		}
 		break;
 	case IDC_COMBO_EXCLUDE_FILE:
 		if (::SendMessage(hwndCtl, CB_GETCOUNT, 0L, 0L) == 0) {
-			int nSize = m_pShareData->m_sSearchKeywords.m_aExcludeFiles.size();
+			const CRecentExcludeFile excludeFiles{};
+			const auto nSize = excludeFiles.GetItemCount();
 			for (int i = 0; i < nSize; ++i) {
-				ApiWrap::Combo_AddString(hwndCtl, m_pShareData->m_sSearchKeywords.m_aExcludeFiles[i]);
+				ApiWrap::Combo_AddString(hwndCtl, excludeFiles.GetItemText(i));
 			}
 		}
 		break;
 	case IDC_COMBO_EXCLUDE_FOLDER:
 		if (::SendMessage(hwndCtl, CB_GETCOUNT, 0L, 0L) == 0) {
-			int nSize = m_pShareData->m_sSearchKeywords.m_aExcludeFolders.size();
+			const CRecentExcludeFolder excludeFolders{};
+			const auto nSize = excludeFolders.GetItemCount();
 			for (int i = 0; i < nSize; ++i) {
-				ApiWrap::Combo_AddString(hwndCtl, m_pShareData->m_sSearchKeywords.m_aExcludeFolders[i]);
+				ApiWrap::Combo_AddString(hwndCtl, excludeFolders.GetItemText(i));
 			}
 		}
 		break;
@@ -227,58 +232,46 @@ BOOL CDlgGrep::OnCbnDropDown( HWND hwndCtl, int wID )
 	return CDialog::OnCbnDropDown( hwndCtl, wID );
 }
 
+/*!
+	次の DoModal() だけ、検索の条件(サブフォルダー・検索オプション・文字コード・結果の出力・出力形式・
+	出力のオプション(-GOPT の F・B・D・E))を、共有設定ではなく gi の値で始める(コマンドラインの -GREPDLG)。
+	共有設定には書かない。共有設定に書くのは、OK で入力の確認がすべて通ったとき(GetData())だけ
+*/
+void CDlgGrep::SetInitialOptions( const GrepInfo& gi )
+{
+	m_bSubFolder = gi.bGrepSubFolder ? TRUE : FALSE;
+	m_sSearchOption = gi.sGrepSearchOption;
+	m_nGrepCharSet = gi.nGrepCharSet;
+	m_nGrepOutputLineType = gi.nGrepOutputLineType;
+	m_nGrepOutputStyle = gi.nGrepOutputStyle;
+	m_bGrepOutputFileOnly = gi.bGrepOutputFileOnly;		// -GOPT=F
+	m_bGrepOutputBaseFolder = gi.bGrepOutputBaseFolder;	// -GOPT=B
+	m_bGrepSeparateFolder = gi.bGrepSeparateFolder;		// -GOPT=D
+	m_bGrepExceptFileRegexp = gi.bGrepExceptFileRegexp;	// -GOPT=E
+	m_bSetOptions = true;
+}
+
 /* モーダルダイアログの表示 */
 int CDlgGrep::DoModal( HINSTANCE hInstance, HWND hwndParent, const WCHAR* pszCurrentFilePath )
 {
-	m_bSubFolder = m_pShareData->m_Common.m_sSearch.m_bGrepSubFolder;			// Grep: サブフォルダーも検索
-	m_sSearchOption = m_pShareData->m_Common.m_sSearch.m_sSearchOption;		// 検索オプション
-	m_nGrepCharSet = m_pShareData->m_Common.m_sSearch.m_nGrepCharSet;			// 文字コードセット
-	m_nGrepOutputLineType = m_pShareData->m_Common.m_sSearch.m_nGrepOutputLineType;	// 行を出力/該当部分/否マッチ行 を出力
-	m_nGrepOutputStyle = m_pShareData->m_Common.m_sSearch.m_nGrepOutputStyle;	// Grep: 出力形式
-	m_bGrepOutputFileOnly = m_pShareData->m_Common.m_sSearch.m_bGrepOutputFileOnly;
-	m_bGrepOutputBaseFolder = m_pShareData->m_Common.m_sSearch.m_bGrepOutputBaseFolder;
-	m_bGrepSeparateFolder = m_pShareData->m_Common.m_sSearch.m_bGrepSeparateFolder;
-	m_bGrepExceptFileRegexp = m_pShareData->m_Common.m_sSearch.m_bGrepExceptFileRegexp;
+	// SetInitialOptions() で設定した検索の条件は、今回だけ使う
+	if( !m_bSetOptions ){
+		m_bSubFolder = m_pShareData->m_Common.m_sSearch.m_bGrepSubFolder;			// Grep: サブフォルダーも検索
+		m_sSearchOption = m_pShareData->m_Common.m_sSearch.m_sSearchOption;		// 検索オプション
+		m_nGrepCharSet = m_pShareData->m_Common.m_sSearch.m_nGrepCharSet;			// 文字コードセット
+		m_nGrepOutputLineType = m_pShareData->m_Common.m_sSearch.m_nGrepOutputLineType;	// 行を出力/該当部分/否マッチ行 を出力
+		m_nGrepOutputStyle = m_pShareData->m_Common.m_sSearch.m_nGrepOutputStyle;	// Grep: 出力形式
+		m_bGrepOutputFileOnly = m_pShareData->m_Common.m_sSearch.m_bGrepOutputFileOnly;
+		m_bGrepOutputBaseFolder = m_pShareData->m_Common.m_sSearch.m_bGrepOutputBaseFolder;
+		m_bGrepSeparateFolder = m_pShareData->m_Common.m_sSearch.m_bGrepSeparateFolder;
+		m_bGrepExceptFileRegexp = m_pShareData->m_Common.m_sSearch.m_bGrepExceptFileRegexp;
+	}
+	m_bSetOptions = false;
 
-	// 2013.05.21 コンストラクタからDoModalに移動
 	// m_strText は呼び出し元で設定済み
-	if( m_szFile[0] == L'\0' && m_pShareData->m_sSearchKeywords.m_aGrepFiles.size() ){
-		wcscpy( m_szFile, m_pShareData->m_sSearchKeywords.m_aGrepFiles[0] );		/* 検索ファイル */
-	}
-	if( m_szFolder[0] == L'\0' && m_pShareData->m_sSearchKeywords.m_aGrepFolders.size() ){
-		wcscpy( m_szFolder, m_pShareData->m_sSearchKeywords.m_aGrepFolders[0] );	/* 検索フォルダー */
-	}
-	
-	/* 除外ファイル */
-	if (m_szExcludeFile[0] == L'\0') {
-		if (m_pShareData->m_sSearchKeywords.m_aExcludeFiles.size()) {
-			wcscpy(m_szExcludeFile, m_pShareData->m_sSearchKeywords.m_aExcludeFiles[0]);
-		}
-		else {
-			/* ユーザーの利便性向上のために除外ファイルに対して初期値を設定する */
-			wcscpy(m_szExcludeFile, DEFAULT_EXCLUDE_FILE_PATTERN);	/* 除外ファイル */
-
-			/* 履歴に残して後で選択できるようにする */
-			m_pShareData->m_sSearchKeywords.m_aExcludeFiles.push_back(DEFAULT_EXCLUDE_FILE_PATTERN);
-		}
-	}
-
-	/* 除外フォルダー */
-	if (m_szExcludeFolder[0] == L'\0') {
-		if (m_pShareData->m_sSearchKeywords.m_aExcludeFolders.size()) {
-			wcscpy(m_szExcludeFolder, m_pShareData->m_sSearchKeywords.m_aExcludeFolders[0]);
-		}
-		else {
-			/* ユーザーの利便性向上のために除外フォルダーに対して初期値を設定する */
-			wcscpy(m_szExcludeFolder, DEFAULT_EXCLUDE_FOLDER_PATTERN);	/* 除外フォルダー */
-			
-			/* 履歴に残して後で選択できるようにする */
-			m_pShareData->m_sSearchKeywords.m_aExcludeFolders.push_back(DEFAULT_EXCLUDE_FOLDER_PATTERN);
-		}
-	}
 
 	if( pszCurrentFilePath ){	// 2010.01.10 ryoji
-		wcscpy(m_szCurrentFilePath, pszCurrentFilePath);
+		wcscpy_s(m_szCurrentFilePath, pszCurrentFilePath);
 	}
 
 	return (int)CDialog::DoModal( hInstance, hwndParent, IDD_GREP, (LPARAM)nullptr );
@@ -287,6 +280,49 @@ int CDlgGrep::DoModal( HINSTANCE hInstance, HWND hwndParent, const WCHAR* pszCur
 BOOL CDlgGrep::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
 {
 	_SetHwnd( hwndDlg );
+
+	// 2013.05.21 コンストラクタからDoModalに移動
+	// 2026.12.14 DoModalからWM_INITDIALOGに移動
+
+	if (CRecentGrepFile grepFiles;
+		m_szFile.empty()
+		&& !grepFiles.empty())
+	{
+		wcscpy_s( m_szFile, grepFiles.GetItemText(0) );		/* 検索ファイル */
+	}
+
+	if (CRecentGrepFolder grepFolders;
+		m_szFolder.empty() &&
+		!grepFolders.empty())
+	{
+		wcscpy_s( m_szFolder, grepFolders.GetItemText(0) );	/* 検索フォルダー */
+	}
+	
+	/* 除外ファイル */
+	if (CRecentExcludeFile excludeFiles;
+		m_szExcludeFile.empty())
+	{
+		if (excludeFiles.empty())
+		{
+			/* ユーザーの利便性向上のために除外ファイルに対して初期値を設定する */
+			excludeFiles.AppendItemText(DEFAULT_EXCLUDE_FILE_PATTERN);
+		}
+
+		wcscpy_s(m_szExcludeFile, excludeFiles.GetItemText(0));
+	}
+
+	/* 除外フォルダー */
+	if (CRecentExcludeFolder excludeFolders;
+		m_szExcludeFolder.empty())
+	{
+		if (excludeFolders.empty())
+		{
+			/* ユーザーの利便性向上のために除外フォルダーに対して初期値を設定する */
+			excludeFolders.AppendItemText(DEFAULT_EXCLUDE_FOLDER_PATTERN);
+		}
+
+		wcscpy_s(m_szExcludeFolder, excludeFolders.GetItemText(0));
+	}
 
 	/* カレントフォルダーが初期値 */
 	if((m_szFolder[0] == L'\0' || m_pShareData->m_Common.m_sSearch.m_bGrepDefaultFolder) &&
@@ -546,17 +582,27 @@ BOOL CDlgGrep::OnBnClicked( int wID )
 	case IDCANCEL:
 //		::EndDialog( hwndDlg, FALSE );
 		if (m_bSelectOnceThisText) {
-			if (m_pShareData->m_sSearchKeywords.m_aGrepFiles.size()) {
-				wcsncpy_s(m_szFile, std::size(m_szFile), m_pShareData->m_sSearchKeywords.m_aGrepFiles[0], _TRUNCATE);	/* 検索ファイル */
+			if (CRecentGrepFile grepFiles{};
+				!grepFiles.empty())
+			{
+				wcscpy_s(m_szFile, grepFiles.GetItemText(0));	/* 検索ファイル */
 			}
-			if (m_pShareData->m_sSearchKeywords.m_aGrepFolders.size()) {
-				wcsncpy_s(m_szFolder, std::size(m_szFolder), m_pShareData->m_sSearchKeywords.m_aGrepFolders[0], _TRUNCATE);	/* 検索フォルダー */
+			if (CRecentGrepFolder grepFolders{};
+				!grepFolders.empty())
+			{
+				wcscpy_s(m_szFolder, grepFolders.GetItemText(0));	/* 検索フォルダー */
 			}
-			if (m_pShareData->m_sSearchKeywords.m_aExcludeFiles.size()) {
-				wcsncpy_s(m_szExcludeFile, std::size(m_szExcludeFile), m_pShareData->m_sSearchKeywords.m_aExcludeFiles[0], _TRUNCATE);	/* 除外ファイル */
+
+			if (CRecentExcludeFile excludeFiles{};
+				!excludeFiles.empty())
+			{
+				wcscpy_s(m_szExcludeFile, excludeFiles.GetItemText(0));	/* 除外ファイル */
 			}
-			if (m_pShareData->m_sSearchKeywords.m_aExcludeFolders.size()) {
-				wcsncpy_s(m_szExcludeFolder, std::size(m_szExcludeFolder), m_pShareData->m_sSearchKeywords.m_aExcludeFolders[0], _TRUNCATE);	/* 除外フォルダー */
+
+			if (CRecentExcludeFolder excludeFolders{};
+				!excludeFolders.empty())
+			{
+				wcscpy_s(m_szExcludeFolder, excludeFolders.GetItemText(0));	/* 除外フォルダー */
 			}
 		}
 		CloseDialog( FALSE );
@@ -738,6 +784,97 @@ void CDlgGrep::SetDataFromThisText( bool bChecked )
 	return;
 }
 
+namespace {
+
+/*!
+	入力の確認で戻るとき、ファイル・フォルダー・除外の値を GetData() に入る前の値に戻す
+
+	「編集中のテキストから検索」のチェックを入れたとき、欄の値をこれらに退避している。
+	GetData() はこれらを :HWND: などで上書きするので、戻さないと、チェックを外しても元の値が欄に戻らない。
+*/
+class CGrepDialogPathsRestorer {
+public:
+	explicit CGrepDialogPathsRestorer( CDlgGrep& dlg ) noexcept
+		: m_dlg( dlg )
+		, m_szFile( dlg.m_szFile )
+		, m_szFolder( dlg.m_szFolder )
+		, m_szExcludeFile( dlg.m_szExcludeFile )
+		, m_szExcludeFolder( dlg.m_szExcludeFolder )
+	{
+	}
+	CGrepDialogPathsRestorer( const CGrepDialogPathsRestorer& ) = delete;
+	CGrepDialogPathsRestorer& operator = ( const CGrepDialogPathsRestorer& ) = delete;
+	CGrepDialogPathsRestorer( CGrepDialogPathsRestorer&& ) = delete;
+	CGrepDialogPathsRestorer& operator = ( CGrepDialogPathsRestorer&& ) = delete;
+	~CGrepDialogPathsRestorer() noexcept
+	{
+		if( !m_bAccepted ){
+			m_dlg.m_szFile = m_szFile;
+			m_dlg.m_szFolder = m_szFolder;
+			m_dlg.m_szExcludeFile = m_szExcludeFile;
+			m_dlg.m_szExcludeFolder = m_szExcludeFolder;
+		}
+	}
+
+	//! 入力の確認がすべて通った。値を戻さない
+	void Accept() noexcept { m_bAccepted = true; }
+
+private:
+	CDlgGrep&		m_dlg;
+	SFilePathLong	m_szFile;
+	SFilePathLong	m_szFolder;
+	SFilePathLong	m_szExcludeFile;
+	SFilePathLong	m_szExcludeFolder;
+	bool			m_bAccepted = false;
+};
+
+/*!
+	Grep ダイアログの入力を共有設定と履歴に書く。入力の確認がすべて通った後に呼ぶ
+*/
+void SaveGrepDialogToShareData( const CDlgGrep& dlg, CommonSetting_Search& sSearch )
+{
+	sSearch.m_nGrepCharSet = dlg.m_nGrepCharSet;			// 文字コード自動判別
+	sSearch.m_nGrepOutputLineType = dlg.m_nGrepOutputLineType;	// 行を出力/該当部分/否マッチ行 を出力
+	sSearch.m_nGrepOutputStyle = dlg.m_nGrepOutputStyle;	// Grep: 出力形式
+	sSearch.m_bGrepOutputFileOnly = dlg.m_bGrepOutputFileOnly;
+	sSearch.m_bGrepOutputBaseFolder = dlg.m_bGrepOutputBaseFolder;
+	sSearch.m_bGrepSeparateFolder = dlg.m_bGrepSeparateFolder;
+	sSearch.m_bGrepExceptFileRegexp = dlg.m_bGrepExceptFileRegexp;
+
+//@@@ 2002.2.2 YAZAKI CShareData.AddToSearchKeyArr()追加に伴う変更
+	/* 検索文字列 */
+	if( 0 < dlg.m_strText.size() ){
+		if( dlg.m_strText.size() < _MAX_PATH ){
+			CSearchKeywordManager().AddToSearchKeyArr( dlg.m_strText.c_str() );
+			sSearch.m_sSearchOption = dlg.m_sSearchOption;		// 検索オプション
+		}
+	}else{
+		// 2014.07.01 空キーも登録する
+		CSearchKeywordManager().AddToSearchKeyArr( L"" );
+	}
+
+	// この編集中のテキストから検索する場合、履歴に残さない	Uchi 2008/5/23
+	// 2016.03.08 Moca 「このファイルから検索」の場合はサブフォルダー共通設定を更新しない
+	if (!dlg.m_bFromThisText) {
+		/* 検索ファイル */
+		CSearchKeywordManager().AddToGrepFileArr( dlg.m_szFile );
+
+		/* 検索フォルダー */
+		CSearchKeywordManager().AddToGrepFolderArr( dlg.m_szFolder );
+
+		/* 除外ファイル */
+		CSearchKeywordManager().AddToExcludeFileArr(dlg.m_szExcludeFile);
+
+		/* 除外フォルダー */
+		CSearchKeywordManager().AddToExcludeFolderArr(dlg.m_szExcludeFolder);
+
+		// Grep：サブフォルダーも検索
+		sSearch.m_bGrepSubFolder = dlg.m_bSubFolder;
+	}
+}
+
+} // namespace
+
 /*! ダイアログデータの取得
 	@retval TRUE  正常
 	@retval FALSE 入力エラー
@@ -799,6 +936,9 @@ int CDlgGrep::GetData( void )
 	/* 検索文字列 */
 	m_bSetText = ApiWrap::DlgItem_GetText( GetHwnd(), IDC_COMBO_TEXT, m_strText );;
 
+	// 入力の確認で戻るときは、ファイル・フォルダー・除外の値をここでの値に戻す
+	CGrepDialogPathsRestorer cPathsRestorer( *this );
+
 	/* 検索ファイル */
 	ApiWrap::DlgItem_GetText( GetHwnd(), IDC_COMBO_FILE, m_szFile, std::size(m_szFile) );
 	bool bFromThisText = IsDlgButtonCheckedBool(GetHwnd(), IDC_CHK_FROMTHISTEXT);
@@ -823,14 +963,6 @@ int CDlgGrep::GetData( void )
 	ApiWrap::DlgItem_GetText( GetHwnd(), IDC_COMBO_EXCLUDE_FILE, m_szExcludeFile, std::size(m_szExcludeFile));
 	/* 除外フォルダー */
 	ApiWrap::DlgItem_GetText( GetHwnd(), IDC_COMBO_EXCLUDE_FOLDER, m_szExcludeFolder, std::size(m_szExcludeFolder));
-
-	m_pShareData->m_Common.m_sSearch.m_nGrepCharSet = m_nGrepCharSet;			// 文字コード自動判別
-	m_pShareData->m_Common.m_sSearch.m_nGrepOutputLineType = m_nGrepOutputLineType;	// 行を出力/該当部分/否マッチ行 を出力
-	m_pShareData->m_Common.m_sSearch.m_nGrepOutputStyle = m_nGrepOutputStyle;	// Grep: 出力形式
-	m_pShareData->m_Common.m_sSearch.m_bGrepOutputFileOnly = m_bGrepOutputFileOnly;
-	m_pShareData->m_Common.m_sSearch.m_bGrepOutputBaseFolder = m_bGrepOutputBaseFolder;
-	m_pShareData->m_Common.m_sSearch.m_bGrepSeparateFolder = m_bGrepSeparateFolder;
-	m_pShareData->m_Common.m_sSearch.m_bGrepExceptFileRegexp = m_bGrepExceptFileRegexp;
 
 	// 引用符の閉じ忘れがあると、後ろに連結する除外パターンまで引用符の中に入ってしまう
 	if( CGrepEnumKeys::HasUnclosedQuote( m_szFile )
@@ -906,7 +1038,6 @@ int CDlgGrep::GetData( void )
 		wcscpy( m_szFolder, szFolder );
 	}
 
-//@@@ 2002.2.2 YAZAKI CShareData.AddToSearchKeyArr()追加に伴う変更
 	/* 検索文字列 */
 	if( 0 < m_strText.size() ){
 		// From Here Jun. 26, 2001 genta
@@ -917,33 +1048,11 @@ int CDlgGrep::GetData( void )
 			return FALSE;
 		}
 		// To Here Jun. 26, 2001 genta 正規表現ライブラリ差し替え
-		if( m_strText.size() < _MAX_PATH ){
-			CSearchKeywordManager().AddToSearchKeyArr( m_strText.c_str() );
-			m_pShareData->m_Common.m_sSearch.m_sSearchOption = m_sSearchOption;		// 検索オプション
-		}
-	}else{
-		// 2014.07.01 空キーも登録する
-		CSearchKeywordManager().AddToSearchKeyArr( L"" );
 	}
 
-	// この編集中のテキストから検索する場合、履歴に残さない	Uchi 2008/5/23
-	// 2016.03.08 Moca 「このファイルから検索」の場合はサブフォルダー共通設定を更新しない
-	if (!m_bFromThisText) {
-		/* 検索ファイル */
-		CSearchKeywordManager().AddToGrepFileArr( m_szFile );
-
-		/* 検索フォルダー */
-		CSearchKeywordManager().AddToGrepFolderArr( m_szFolder );
-
-		/* 除外ファイル */
-		CSearchKeywordManager().AddToExcludeFileArr(m_szExcludeFile);
-
-		/* 除外フォルダー */
-		CSearchKeywordManager().AddToExcludeFolderArr(m_szExcludeFolder);
-
-		// Grep：サブフォルダーも検索
-		m_pShareData->m_Common.m_sSearch.m_bGrepSubFolder = m_bSubFolder;
-	}
+	// 入力の確認がすべて通った。共有設定と履歴に書くのは、ここまで来てからにする
+	cPathsRestorer.Accept();
+	SaveGrepDialogToShareData( *this, m_pShareData->m_Common.m_sSearch );
 
 	return TRUE;
 }

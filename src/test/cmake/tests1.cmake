@@ -6,30 +6,52 @@
 #   ${CMAKE_GENERATOR_PLATFORM}
 #   ${EXE_ARCH}
 
+set(TESTS1_EXE_MANIFEST "${CMAKE_BINARY_DIR}/tests1.exe.manifest")
+set(TESTS1_MANIFEST_RC "${CMAKE_BINARY_DIR}/tests1_manifest.rc")
+
 # Create a custom command for tests1.exe.manifest generation
 add_custom_command(
-  OUTPUT "${CMAKE_BINARY_DIR}/tests1.exe.manifest"
-  COMMAND ${CMAKE_COMMAND} 
-    -DSOURCE_DIR=${CMAKE_SOURCE_DIR}
-    -DEXE_NAME="tests1.exe"
-    -DEXE_ARCH="${EXE_ARCH}"
-    -DOUTPUT_FILE="${CMAKE_BINARY_DIR}/tests1.exe.manifest"
-    -P ${CMAKE_SOURCE_DIR}/src/main/cmake/manifest.cmake
-  COMMAND ${CMAKE_COMMAND} -E touch "${CMAKE_BINARY_DIR}/tests1.exe.manifest"
+  OUTPUT "${TESTS1_EXE_MANIFEST}"
+  COMMAND ${CMAKE_COMMAND}
+    "-DSOURCE_DIR=${CMAKE_SOURCE_DIR}"
+    -DEXE_NAME=tests1.exe
+    "-DEXE_ARCH=${EXE_ARCH}"
+    "-DOUTPUT_FILE=${TESTS1_EXE_MANIFEST}"
+    -P "${CMAKE_SOURCE_DIR}/src/main/cmake/manifest.cmake"
+  COMMAND ${CMAKE_COMMAND} -E touch "${TESTS1_EXE_MANIFEST}"
   DEPENDS
     "${CMAKE_SOURCE_DIR}/src/main/cmake/manifest.cmake"
     "${CMAKE_SOURCE_DIR}/src/main/cmake/manifest.in"
   COMMENT "Generating tests1.exe.manifest"
+  VERBATIM
+)
+
+add_custom_command(
+  OUTPUT "${TESTS1_MANIFEST_RC}"
+  COMMAND ${CMAKE_COMMAND}
+    "-DSOURCE_DIR=${CMAKE_SOURCE_DIR}"
+    "-DOUTPUT_FILE=${TESTS1_MANIFEST_RC}"
+    "-DMANIFEST_FILE=${TESTS1_EXE_MANIFEST}"
+    -P "${CMAKE_SOURCE_DIR}/src/main/cmake/manifest_resource.cmake"
+  COMMAND ${CMAKE_COMMAND} -E touch "${TESTS1_MANIFEST_RC}"
+  DEPENDS
+    "${CMAKE_SOURCE_DIR}/src/main/cmake/manifest_resource.cmake"
+    "${CMAKE_SOURCE_DIR}/src/main/cmake/manifest_resource.in"
+    "${TESTS1_EXE_MANIFEST}"
+  COMMENT "Generating tests1_manifest.rc"
+  VERBATIM
 )
 
 # Create a custom target that depends on the generated file
 add_custom_target(generate_tests1_exe_manifest
   DEPENDS
-    "${CMAKE_BINARY_DIR}/tests1.exe.manifest"
+    "${TESTS1_MANIFEST_RC}"
 )
 
 # Find GoogleTest's package(required)
 find_package(GTest CONFIG REQUIRED)
+
+find_package(miniz-cpp CONFIG REQUIRED)
 
 # Find OpenCppCoverage for coverage test
 find_program(OpenCppCoverage_EXECUTABLE OpenCppCoverage
@@ -45,47 +67,6 @@ find_program(UV_EXECUTABLE
   NAMES uv
   REQUIRED
 )
-
-set(MINIZ_SOURCE_DIR "${CMAKE_SOURCE_DIR}/externals/miniz-cpp")
-set(MINIZ_INCLUDE_DIR "${CMAKE_BINARY_DIR}/include/miniz-cpp")
-set(MINIZ_FETCH_STAMP "${CMAKE_BINARY_DIR}/miniz-cpp-fetch.stamp")
-
-add_custom_command(
-  OUTPUT "${MINIZ_FETCH_STAMP}"
-  COMMAND ${CMAKE_COMMAND}
-    -DGIT_EXECUTABLE:FILEPATH=${GIT_EXECUTABLE}
-    -DREPO_ROOT:PATH=${CMAKE_SOURCE_DIR}
-    -DSUBMODULE_PATH:STRING=externals/miniz-cpp
-    -DLOCK_PATH:FILEPATH=${CMAKE_BINARY_DIR}/cmake-submodule-update.lock
-    -P ${CMAKE_SOURCE_DIR}/src/main/cmake/git_submodule_update_locked.cmake
-  COMMAND ${CMAKE_COMMAND} -E touch "${MINIZ_FETCH_STAMP}"
-  DEPENDS
-    "${CMAKE_SOURCE_DIR}/.gitmodules"
-    "${CMAKE_SOURCE_DIR}/src/main/cmake/git_submodule_update_locked.cmake"
-  WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-  COMMENT "Fetching miniz-cpp's source files"
-)
-
-add_custom_command(
-  OUTPUT "${MINIZ_INCLUDE_DIR}/zip_file.hpp"
-  COMMAND ${CMAKE_COMMAND} -E make_directory "${MINIZ_INCLUDE_DIR}"
-  COMMAND ${CMAKE_COMMAND} -E copy_if_different "${MINIZ_SOURCE_DIR}/zip_file.hpp" "${MINIZ_INCLUDE_DIR}/zip_file.hpp"
-  DEPENDS
-    "${MINIZ_FETCH_STAMP}"
-    "${MINIZ_SOURCE_DIR}/zip_file.hpp"
-  COMMENT "Copying miniz-cpp/zip_file.hpp to include directory"
-)
-
-add_custom_target(generate_miniz ALL
-  DEPENDS
-    "${MINIZ_INCLUDE_DIR}/zip_file.hpp"
-)
-
-if(MINGW)
-  set_property(DIRECTORY APPEND PROPERTY
-    ADDITIONAL_CLEAN_FILES "${MINIZ_INCLUDE_DIR}"
-  )
-endif()
 
 # define precompiled headers
 set(TESTS1_PCH_HEADER ${CMAKE_SOURCE_DIR}/src/test/resources/pch.h)
@@ -320,8 +301,10 @@ add_executable(tests1
 )
 
 if(MSVC)
+  target_link_options(tests1 PRIVATE /MANIFEST:NO)
   set_source_files_properties(
     "${CMAKE_SOURCE_DIR}/src/test/cpp/tests1/test-csakuraenvironment.cpp"
+    "${CMAKE_SOURCE_DIR}/src/test/cpp/tests1/test-grep-cmdline.cpp"
     "${CMAKE_SOURCE_DIR}/src/test/cpp/tests1/test-window.cpp"
     PROPERTIES
       COMPILE_OPTIONS "/bigobj"
@@ -354,6 +337,7 @@ target_link_libraries(tests1
     sakura_core
     GTest::gtest
     GTest::gmock
+    miniz-cpp::miniz-cpp
 )
 
 set_target_properties(tests1
@@ -366,31 +350,12 @@ add_custom_command(TARGET tests1 PRE_LINK
   COMMAND ${CMAKE_COMMAND} -E remove -f $<TARGET_FILE:tests1>
 )
 
+target_sources(tests1
+  PRIVATE
+    "${TESTS1_MANIFEST_RC}"
+)
+
 if(MINGW)
-  set(TESTS1_EXE_MANIFEST "${CMAKE_BINARY_DIR}/tests1.exe.manifest")
-  set(TESTS1_MANIFEST_RC "${CMAKE_BINARY_DIR}/tests1_manifest.rc")
-
-  # Create a custom command for tests1_manifest.rc generation
-  add_custom_command(
-    OUTPUT "${TESTS1_MANIFEST_RC}"
-    COMMAND ${CMAKE_COMMAND} 
-      -DSOURCE_DIR="${CMAKE_SOURCE_DIR}"
-      -DOUTPUT_FILE="${TESTS1_MANIFEST_RC}"
-      -DMANIFEST_FILE="${TESTS1_EXE_MANIFEST}"
-      -P ${CMAKE_SOURCE_DIR}/src/main/cmake/manifest_resource.cmake
-    COMMAND ${CMAKE_COMMAND} -E touch "${TESTS1_MANIFEST_RC}"
-    DEPENDS
-      "${CMAKE_SOURCE_DIR}/src/main/cmake/manifest_resource.cmake"
-      "${CMAKE_SOURCE_DIR}/src/main/cmake/manifest_resource.in"
-      "${TESTS1_EXE_MANIFEST}"
-    COMMENT "Generating tests1_manifest.rc"
-  )
-
-  target_sources(tests1
-    PRIVATE
-      "${TESTS1_MANIFEST_RC}"
-  )
-
   # Add include directories for tests1
   target_include_directories(tests1
     PRIVATE
@@ -412,6 +377,5 @@ add_dependencies(tests1
   test_resource_zip
   test_outline_zip
   test_dllplugin_zip
-  generate_miniz
   ppa_stub
 )

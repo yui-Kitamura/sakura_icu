@@ -167,7 +167,7 @@ ECodeType CFileLoad::FileOpen( LPCWSTR pFileName, bool bBigFile, ECodeType CharC
 		nullptr						// テンプレートファイルのハンドル
 	);
 	if( hFile == INVALID_HANDLE_VALUE ){
-		throw CError_FileOpen();
+		throw CError_FileOpen( ::GetLastError() );
 	}
 	m_hFile = hFile;
 
@@ -177,7 +177,7 @@ ECodeType CFileLoad::FileOpen( LPCWSTR pFileName, bool bBigFile, ECodeType CharC
 		DWORD lastError = ::GetLastError();
 		if( NO_ERROR != lastError ){
 			FileClose();
-			throw CError_FileOpen();
+			throw CError_FileOpen( lastError );
 		}
 	}
 	if (!CFileLoad::IsLoadableSize(fileSize.QuadPart, bBigFile)) {
@@ -195,8 +195,9 @@ ECodeType CFileLoad::FileOpen( LPCWSTR pFileName, bool bBigFile, ECodeType CharC
 			m_pReadBufTop = (const char*)MapViewOfFile( m_hFileMapping, FILE_MAP_READ, 0, 0, 0 );
 		}
 		if( m_pReadBufTop == nullptr ){
+			const DWORD dwError = ::GetLastError();	// FileClose() で上書きされる前に取る
 			FileClose();
-			throw CError_FileOpen();
+			throw CError_FileOpen( dwError );
 		}
 	}
 
@@ -206,6 +207,12 @@ ECodeType CFileLoad::FileOpen( LPCWSTR pFileName, bool bBigFile, ECodeType CharC
 		CharCode = mediator.CheckKanjiCode(m_pReadBufTop, nKanjiCheckLen);
 	}
 	// To Here Jun. 08, 2003
+	// UTF-16 のコードページ番号は、UTF-16 の文字コードセットとして読む(IsValidCodePage() は 1200・1201 を偽とする)
+	if( CharCode == 1200 ){
+		CharCode = CODE_UNICODE;
+	}else if( CharCode == 1201 ){
+		CharCode = CODE_UNICODEBE;
+	}
 	// 不正な文字コードのときはデフォルト(SJIS:無変換)を設定
 	if( !IsValidCodeOrCPType(CharCode) ){
 		CharCode = CODE_DEFAULT;
@@ -342,11 +349,31 @@ EConvertResult CFileLoad::ReadLine( CNativeW* pUnicodeBuffer, CEol* pcEol )
 }
 
 /*!
+	直前の ReadLine() で読んだ行の、文字コードを変換する前のバイト列(改行を含む)を返す
+
+	@return	バイト列。次に ReadLine() か FileClose() を呼ぶまで使える
+	@retval	nullptr	読んだ行とバイト列が 1 対 1 に対応しない。次の 2 つの場合
+			- UTF-7: 変換した後に行を分けるので、1 つのバイト列が複数の行になることがある
+			- BOM のあるファイルの 1 行目: バイト列に BOM が入っている
+*/
+const CMemory* CFileLoad::GetRawLine() const
+{
+	if( m_CharCode == CODE_UTF7 || m_CharCode == CP_UTF7 ){
+		return nullptr;
+	}
+	if( m_bBomExist && m_nLineIndex == 0 ){
+		return nullptr;
+	}
+	return &m_cLineBuffer;
+}
+
+/*!
 	次の論理行を文字コード変換してロードする
 	順次アクセス専用
 	GetNextLineのような動作をする
 	@return	NULL以外	1行を保持しているデータの先頭アドレスを返す。永続的ではない一時的な領域。
 			NULL		データがなかった
+	@throw	CError_FileRead	空でない行を文字コード変換できなかった(ファイルの終わりと区別する)
 */
 EConvertResult CFileLoad::ReadLine_core(
 	CNativeW*	pUnicodeBuffer,	//!< [out] UNICODEデータ受け取りバッファ。改行も含めて読み取る。
@@ -384,6 +411,9 @@ EConvertResult CFileLoad::ReadLine_core(
 	EConvertResult eConvertResult = CIoBridge::FileToImpl(m_cLineBuffer, pUnicodeBuffer, m_pCodeBase,m_nFlag);
 	if(eConvertResult==RESULT_LOSESOME){
 		eRet = RESULT_LOSESOME;
+	}else if( eConvertResult == RESULT_FAILURE && 0 < m_cLineBuffer.GetRawLength() ){
+		// 変換できなかった行を、ファイルの終わり(空の行)と区別する。呼び出し元は読み込みを止めてエラーにする
+		throw CError_FileRead();
 	}
 
 	m_nLineIndex++;
@@ -408,7 +438,7 @@ EConvertResult CFileLoad::ReadLine_core(
 	 現在の進行率を取得する
 	 @return 0% - 100%  若干誤差が出る
 */
-int CFileLoad::GetPercent( void ){
+int CFileLoad::GetPercent( void ) const{
 	int nRet;
 	const size_t nSize = (m_nReadBufOffsetEnd - m_nReadBufOffsetBegin);
 	if( 0 == nSize || m_nReadBufOffsetEnd <= m_nReadBufOffsetCurrent ){
@@ -480,7 +510,6 @@ const char* CFileLoad::GetNextLineCharCode(
 				EEolType::line_separator,
 				EEolType::paragraph_separator,
 			};
-			nLen = nDataLen;
 			for( i = nbgn; i < nDataLen; ++i ){
 				if( pData[i] == '\r' || pData[i] == '\n' ){
 					pcEol->SetTypeByStringForFile( &pData[i], nDataLen - i );

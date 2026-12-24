@@ -217,6 +217,9 @@ bool CNormalProcess::InitializeProcess(
 	m_pcEditApp->Create(GetProcessInstance());
 	CEditWnd* pEditWnd = m_pcEditApp->GetEditWindow();
 
+	//コモンコントロール初期化
+	MyInitCommonControls();
+
 	// 編集ウィンドウの作成
 	const auto hEditWnd = pEditWnd->CreateMainWnd(nCmdShow);
 	if (!hEditWnd) {
@@ -281,33 +284,26 @@ bool CNormalProcess::InitializeProcess(
 
 			this->m_pcEditApp->m_pcGrepAgent->DoGrep( &pEditWnd->GetActiveView(), gi );
 			pEditWnd->m_cDlgFuncList.Refresh();	// アウトラインを再解析する
+			if( !this->m_pcEditApp->m_pcGrepAgent->m_bGrepMode ){
+				// Grep が始まらなかったときは、ふつうの無題のウィンドウになるので、番号を振る
+				CAppNodeManager::getInstance()->GetNoNameNumber( pEditWnd->GetHwnd() );
+				pEditWnd->UpdateCaption();
+			}
 		}
 		else{
 			CAppNodeManager::getInstance()->GetNoNameNumber( pEditWnd->GetHwnd() );
 			pEditWnd->UpdateCaption();
 			
 			//-GREPDLGでダイアログを出す。　引数も反映（2002/03/24 YAZAKI）
-			if( gi.cmGrepKey.GetStringLength() < _MAX_PATH ){
-				CSearchKeywordManager().AddToSearchKeyArr( gi.cmGrepKey.GetStringPtr() );
-			}
-			if( gi.cmGrepFile.GetStringLength() < MAX_GREP_PATH ){
-				CSearchKeywordManager().AddToGrepFileArr( gi.cmGrepFile.GetStringPtr() );
-			}
+			// 引数はダイアログの初期値にだけ使い、共有設定と履歴には書かない。書くのは、ダイアログを OK で閉じたとき
 			CNativeW cmemGrepFolder = gi.cmGrepFolder;
-			if( gi.cmGrepFolder.GetStringLength() < MAX_GREP_PATH ){
-				CSearchKeywordManager().AddToGrepFolderArr( gi.cmGrepFolder.GetStringPtr() );
-				// 2013.05.21 指定なしの場合はカレントフォルダーにする
-				if( cmemGrepFolder.GetStringLength() == 0 ){
-					WCHAR szCurDir[_MAX_PATH];
-					::GetCurrentDirectory( int(std::size(szCurDir)), szCurDir );
-					cmemGrepFolder.SetString( szCurDir );
-				}
+			// 2013.05.21 指定なしの場合はカレントフォルダーにする
+			if( cmemGrepFolder.GetStringLength() == 0 ){
+				WCHAR szCurDir[_MAX_PATH];
+				::GetCurrentDirectory( int(std::size(szCurDir)), szCurDir );
+				cmemGrepFolder.SetString( szCurDir );
 			}
-			GetDllShareData().m_Common.m_sSearch.m_bGrepSubFolder = gi.bGrepSubFolder;
-			GetDllShareData().m_Common.m_sSearch.m_sSearchOption = gi.sGrepSearchOption;
-			GetDllShareData().m_Common.m_sSearch.m_nGrepCharSet = gi.nGrepCharSet;
-			GetDllShareData().m_Common.m_sSearch.m_nGrepOutputLineType = gi.nGrepOutputLineType;
-			GetDllShareData().m_Common.m_sSearch.m_nGrepOutputStyle = gi.nGrepOutputStyle;
+			pEditWnd->m_cDlgGrep.SetInitialOptions( gi );
 			// 2003.06.23 Moca GREPダイアログ表示前にMutexを解放
 			//	こうしないとGrepが終わるまで新しいウィンドウを開けない
 			hMutex.unlock();
@@ -318,8 +314,13 @@ bool CNormalProcess::InitializeProcess(
 			//	引数の設定がBOXに反映されない
 			pEditWnd->m_cDlgGrep.m_strText = gi.cmGrepKey.GetStringPtr();		/* 検索文字列 */
 			pEditWnd->m_cDlgGrep.m_bSetText = true;
-			pEditWnd->m_cDlgGrep.m_szFile = gi.cmGrepFile.GetStringPtr();	/* 検索ファイル */
-			pEditWnd->m_cDlgGrep.m_szFolder = cmemGrepFolder.GetStringPtr();	/* 検索フォルダー */
+			// ダイアログの欄に入らない長さは入れない(入れると std::overflow_error になる)。その欄は履歴の先頭で始まる
+			if( gi.cmGrepFile.GetStringLength() < int(MAX_GREP_PATH) ){
+				pEditWnd->m_cDlgGrep.m_szFile = gi.cmGrepFile.GetStringPtr();	/* 検索ファイル */
+			}
+			if( cmemGrepFolder.GetStringLength() < int(MAX_GREP_PATH) ){
+				pEditWnd->m_cDlgGrep.m_szFolder = cmemGrepFolder.GetStringPtr();	/* 検索フォルダー */
+			}
 
 			// Feb. 23, 2003 Moca Owner windowが正しく指定されていなかった
 			if (pEditWnd->m_cDlgGrep.DoModal(GetProcessInstance(), hEditWnd,  LPCWSTR(nullptr))) {

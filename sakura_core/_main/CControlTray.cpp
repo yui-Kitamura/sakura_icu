@@ -146,21 +146,35 @@ void CControlTray::DoGrep()
 		return;
 	}
 
-	if( 0 < m_pShareData->m_sSearchKeywords.m_aSearchKeys.size()
-		&& m_nCurSearchKeySequence < GetDllShareData().m_Common.m_sSearch.m_nSearchKeySequence ){
-		m_cDlgGrep.m_strText = m_pShareData->m_sSearchKeywords.m_aSearchKeys[0];
+	if (CRecentSearch searchKeys;
+		!searchKeys.empty() &&
+		m_nCurSearchKeySequence < GetDllShareData().m_Common.m_sSearch.m_nSearchKeySequence)
+	{
+		m_cDlgGrep.m_strText = searchKeys.GetItemText(0);
 	}
-	if( 0 < m_pShareData->m_sSearchKeywords.m_aGrepFiles.size() ){
-		m_cDlgGrep.m_szFile = m_pShareData->m_sSearchKeywords.m_aGrepFiles[0];		/* 検索ファイル */
+
+	if (CRecentGrepFile grepFiles;
+		!grepFiles.empty())
+	{
+		m_cDlgGrep.m_szFile = grepFiles.GetItemText(0);		/* 検索ファイル */
 	}
-	if( 0 < m_pShareData->m_sSearchKeywords.m_aGrepFolders.size() ){
-		m_cDlgGrep.m_szFolder = m_pShareData->m_sSearchKeywords.m_aGrepFolders[0];	/* 検索フォルダー */
+
+	if (CRecentGrepFolder grepFolders;
+		!grepFolders.empty())
+	{
+		m_cDlgGrep.m_szFolder = grepFolders.GetItemText(0);	/* 検索フォルダー */
 	}
-	if (0 < m_pShareData->m_sSearchKeywords.m_aExcludeFiles.size()) {
-		m_cDlgGrep.m_szExcludeFile = m_pShareData->m_sSearchKeywords.m_aExcludeFiles[0];	/* 除外ファイル */
+
+	if (CRecentExcludeFile excludeFiles;
+		!excludeFiles.empty())
+	{
+		m_cDlgGrep.m_szExcludeFile = excludeFiles.GetItemText(0);	/* 除外ファイル */
 	}
-	if (0 < m_pShareData->m_sSearchKeywords.m_aExcludeFolders.size()) {
-		m_cDlgGrep.m_szExcludeFolder = m_pShareData->m_sSearchKeywords.m_aExcludeFolders[0];	/* 除外フォルダー */
+
+	if (CRecentExcludeFolder excludeFolders;
+		!excludeFolders.empty())
+	{
+		m_cDlgGrep.m_szExcludeFolder = excludeFolders.GetItemText(0);	/* 除外フォルダー */
 	}
 
 	/* Grepダイアログの表示 */
@@ -1051,7 +1065,7 @@ bool CControlTray::OpenNewEditor(
 	HWND				hWndParent,			//!< [in] 親ウィンドウハンドル．エラーメッセージ表示用
 	const SLoadInfo&	sLoadInfo,			//!< [in]
 	const WCHAR*		szCmdLineOption,	//!< [in] 追加のコマンドラインオプション
-	bool				sync,				//!< [in] trueなら新規エディタの起動まで待機する
+	bool				sync,				//!< [in] trueなら新規エディタの起動まで待機する。Grepなら、Grepが終わるまで待機する
 	const WCHAR*		pszCurDir,			//!< [in] 新規エディタのカレントディレクトリ(NULL可)
 	bool				bNewWindow			//!< [in] 新規エディタを新しいウインドウで開く
 )
@@ -1067,6 +1081,10 @@ bool CControlTray::OpenNewEditor(
 		OkMessage( nullptr, LS(STR_MAXWINDOW), MAX_EDITWINDOWS );
 		return false;
 	}
+
+	// 呼び出し元が同期を求めたときだけ、Grep が終わるまで待つ。
+	// (タブまとめとレスポンスファイルで同期にするのは、起動を待つため。Grep の終わりは待たない)
+	const bool waitGrepCompleted = sync;
 
 	// タブまとめモードかどうか
 	const auto isTabMatome =
@@ -1105,19 +1123,14 @@ bool CControlTray::OpenNewEditor(
 		// 新規エディタをウインドウで開く、の指定がない
 		else if (const auto pMainWnd = GetAppMainWndPtr()) {
 			// 現在の編集ウィンドウのグループIDを使用する
-			nGroup = CAppNodeManager::getInstance()->GetEditNode(pMainWnd->GetHwnd())->GetGroup();
+			// 編集ウィンドウの一覧に無いウィンドウ(トレイなど)なら null になるので、null を受け付ける版で取る
+			nGroup = EditNode::GetGroup_Safe(CAppNodeManager::getInstance()->GetEditNode(pMainWnd->GetHwnd()));
 		}
 
 		// 妥当なグループIDを取得できた場合のみ引数に反映する
 		if (0 < nGroup) {
 			commandArgs.emplace_back(std::format(L"-GROUP={:d}", nGroup));
 		}
-	}
-
-	// 追加のコマンドラインオプション
-	auto additionalOpts = std::vector<std::wstring_view>{};
-	if (szCmdLineOption) {
-		additionalOpts = SplitLegacyCommandLine(szCmdLineOption);
 	}
 
 	//FIXME: 追加のコマンドラインがあふれた場合の仕様を再検討する必要がある
@@ -1167,6 +1180,10 @@ bool CControlTray::OpenNewEditor(
 			commandArgs.emplace_back(std::format(LR"(-@="{:s}")", szResponseFile.c_str()));
 		}
 		else {
+			// 入りきるときだけ引数に分ける。
+			// SplitLegacyCommandLine() の正規表現は、引用符の中の 1 文字ごとに再帰するので、
+			// 長い引数(Grep の除外を足した -GFILE など)ではスタックが足りなくなり、プロセスが落ちる
+			const auto additionalOpts = SplitLegacyCommandLine(opts);
 			std::ranges::transform(
 				additionalOpts,
 				std::back_inserter(commandArgs),
@@ -1194,7 +1211,9 @@ bool CControlTray::OpenNewEditor(
 		const auto ep = cxx::ProcessHolder::CreateEditorProcess(
 			commandArgs,
 			pszCurDir ? std::make_optional<std::filesystem::path>(pszCurDir) : std::nullopt,
-			sync
+			sync,
+			std::nullopt,
+			waitGrepCompleted
 		);
 
 		bRet = true;

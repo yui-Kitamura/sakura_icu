@@ -9,13 +9,20 @@
 
 #include "dlg/CDlgGrep.h"
 #include "dlg/CDlgGrepReplace.h"
+#include "util/os/MockOle32.hpp"	// 行コピーを OleGetClipboard() のモックで渡す
 #include "func/Funccode.h"
 #include "env/DLLSHAREDATA.h"
 #include "util/os/MockUser32.hpp"
 
 #include "config/app_constants.h"
 
+#include <algorithm>
+#include <fstream>
 #include <initializer_list>
+#include <iterator>
+#include <string>
+#include <tuple>
+#include <vector>
 
 namespace grep_test {
 
@@ -150,6 +157,27 @@ struct GrepDialogTest : public GrepTestSuite {
 			SendDlgCommand(hDlg, IDCANCEL);
 		});
 		FORWARD_WM_COMMAND(pcEditWnd->GetHwnd(), F_GREP_DIALOG, nullptr, BN_CLICKED, pcEditWnd->DispatchEvent);
+	}
+
+	//! キーマクロの記録を始める(記録中のウィンドウをこの編集ウィンドウにし、記録を空にする)
+	static void StartRecordingKeyMacro()
+	{
+		auto& flags = GetDllShareData().m_sFlags;
+		flags.m_bRecordingKeyMacro = TRUE;
+		flags.m_hwndRecordingKeyMacro = pcEditWnd->GetHwnd();
+		pcSMacroMgr->Clear(STAND_KEYMACRO);
+	}
+
+	//! キーマクロの記録を終え、記録した内容を保存したファイルの中身を返す(何も記録していなければ空)
+	std::string StopRecordingKeyMacro() const
+	{
+		auto& flags = GetDllShareData().m_sFlags;
+		flags.m_bRecordingKeyMacro = FALSE;
+		flags.m_hwndRecordingKeyMacro = nullptr;
+		const auto path = folder.Path() / L"record.mac";
+		EXPECT_THAT(pcSMacroMgr->Save(STAND_KEYMACRO, nullptr, path.c_str()), IsTrue());
+		std::ifstream fs(path, std::ios::binary);
+		return std::string((std::istreambuf_iterator<char>(fs)), std::istreambuf_iterator<char>());
 	}
 };
 
@@ -600,6 +628,53 @@ TEST_F(GrepDialogTest, ReplaceWithBackup)
 	EXPECT_THAT(folder.ReadFile(L"a.txt.skrold"), Eq("HIT x HIT\r\nnone\r\nHIT\r\n"));
 }
 
+//! 置換後の欄には、検索語の履歴ではなく、置換後の履歴の先頭が入る(#3057)
+TEST_F(GrepDialogTest, ReplaceTextComesFromReplaceHistory)
+{
+	// 他のウィンドウで置換した後と同じく、履歴のほうがダイアログの覚えているものより新しい状態にする
+	CSearchKeywordManager().AddToSearchKeyArr(L"searched");
+	CSearchKeywordManager().AddToReplaceKeyArr(L"replaced");
+
+	auto& dlg = pcEditWnd->m_cDlgGrepReplace;
+	dlg.m_strText2 = L"before";
+	dlg.m_nReplaceKeySequence = GetDllShareData().m_Common.m_sSearch.m_nReplaceKeySequence - 1;
+
+	std::wstring shown;
+	dialog::ModalDialogCloser closer(L"Grep置換", [&shown](HWND hDlg) {
+		shown = GetText(hDlg, IDC_COMBO_TEXT2);
+		SendDlgCommand(hDlg, IDCANCEL);
+	});
+	FORWARD_WM_COMMAND(pcEditWnd->GetHwnd(), F_GREP_REPLACE_DLG, nullptr, BN_CLICKED, pcEditWnd->DispatchEvent);
+
+	EXPECT_THAT(shown, StrEq(L"replaced"));
+
+	// 他のテストに影響しないよう、履歴を消す
+	GetDllShareData().m_sSearchKeywords.m_aSearchKeys.clear();
+	GetDllShareData().m_sSearchKeywords.m_aReplaceKeys.clear();
+}
+
+/*!
+	無題・未編集の文書で Grep 置換をすると、Grep と同じく文書タイプを Grep の結果用にして固定する(#2889)
+	(テストの環境に grepout の文書タイプが無くても、固定したかは確かめられる)
+*/
+TEST_F(GrepDialogTest, ReplaceLocksDocumentType)
+{
+	AddBasicFiles();
+	ASSERT_THAT(pcEditDoc->m_cDocType.GetDocumentLockState(), IsFalse());
+
+	dialog::ModalDialogCloser closer(L"Grep置換", [this](HWND hDlg) {
+		SetConditions(hDlg, L"HIT", L"a.txt");
+		SetText(hDlg, IDC_COMBO_TEXT2, L"REP");
+		Check(hDlg, IDC_CHK_PASTE, false);
+		Check(hDlg, IDC_CHK_BACKUP, false);
+		SendDlgCommand(hDlg, IDOK);
+	});
+	FORWARD_WM_COMMAND(pcEditWnd->GetHwnd(), F_GREP_REPLACE_DLG, nullptr, BN_CLICKED, pcEditWnd->DispatchEvent);
+
+	EXPECT_THAT(folder.ReadFile(L"a.txt"), Eq("REP x REP\r\nnone\r\nREP\r\n"));
+	EXPECT_THAT(pcEditDoc->m_cDocType.GetDocumentLockState(), IsTrue());
+}
+
 // ---------------------------------------------------------------------------
 // 文字コード・そのほかのイレギュラーケース
 // ---------------------------------------------------------------------------
@@ -701,6 +776,102 @@ TEST_F(GrepDialogTest, ReplacePasteWithEmptyClipboard)
 
 	EXPECT_THAT(shown, Eq(std::wstring(LS(STR_DLGREPLC_CLIPBOARD))));
 	EXPECT_THAT(folder.ReadFile(L"a.txt"), Eq("HIT x HIT\r\nnone\r\nHIT\r\n"));
+}
+
+/*!
+	@brief Grep 置換ダイアログの「クリップボードから貼り付け」で、行コピーを受け付けるかのテスト
+
+	行コピーは、OleGetClipboard() をモックにして、行コピーの印(MSDEVLineSelect など)を付けたデータで渡す。
+	貼り付けられるかの判定(CClipboard::HasValidData())は実際のクリップボードを見るので、実際のクリップボードには同じ中身を普通のテキストで置く。
+	共通設定の「ラインモード貼り付けを可能にする」は、テストごとに決めて、終わったら戻す。
+*/
+struct GrepDialogLineCopyTest : public GrepDialogTest {
+	CommonSetting_Edit& edit = GetDllShareData().m_Common.m_sEdit;
+	const bool savedLineModePaste = edit.m_bEnableLineModePaste;
+
+	void TearDown() override
+	{
+		Ole32::resetInstance();
+		edit.m_bEnableLineModePaste = savedLineModePaste;
+		GrepDialogTest::TearDown();
+	}
+
+	//! クリップボードに、行コピーの印を付けた text を置く
+	static void SetLineCopy(std::wstring_view text)
+	{
+		// 実際のクリップボードには、普通のテキストを置く
+		ASSERT_THAT(::OpenClipboard(pcEditWnd->GetHwnd()), IsTrue());
+		::EmptyClipboard();
+		HGLOBAL hGlobal = ::GlobalAlloc(GMEM_MOVEABLE, (text.size() + 1) * sizeof(wchar_t));
+		auto p = static_cast<wchar_t*>(::GlobalLock(hGlobal));
+		std::copy_n(text.data(), text.size(), p);
+		p[text.size()] = L'\0';
+		::GlobalUnlock(hGlobal);
+		::SetClipboardData(CF_UNICODETEXT, hGlobal);
+		::CloseClipboard();
+
+		// 中身を読む所(ダイアログの判定と Grep 置換)には、行コピーの印を付けたデータを渡す
+		Ole32::setInstance<MockOle32>();
+		auto pOle32 = static_cast<MockOle32*>(Ole32::getInstance());
+		EXPECT_CALL(*pOle32, OleGetClipboard(_))
+			.WillRepeatedly([clip = std::wstring(text)](LPDATAOBJECT* ppDataObject) {
+				const auto data = CDataObject::make_instance(clip, false, true);
+				*ppDataObject = data;
+				data->AddRef();	// 受け取った側が Release する
+				return S_OK;
+			});
+	}
+};
+
+//! ラインモード貼り付けが可能なら、行コピーでは OK を受け付けず、「クリップボードから貼り付け」を外す。ファイルは変えない
+TEST_F(GrepDialogLineCopyTest, RejectsLineCopy)
+{
+	AddBasicFiles();
+	edit.m_bEnableLineModePaste = true;
+	SetLineCopy(L"Z");
+
+	std::wstring shown;
+	auto pUser32 = (MockUser32*)User32::getInstance();
+	EXPECT_CALL(*pUser32, MessageBoxExW(_, _, _, _, _)).WillOnce(Invoke([&shown](HWND, LPCWSTR text, LPCWSTR, UINT, WORD) {
+		shown = text ? text : L"";
+		return IDOK;
+	}));
+
+	// 行コピーだと OK は受け付けられない(ダイアログは閉じない)ので、キャンセルで閉じる
+	bool pasteChecked = true;
+	dialog::ModalDialogCloser closer(L"Grep置換", [this, &pasteChecked](HWND hDlg) {
+		SetConditions(hDlg, L"HIT", L"a.txt");
+		SetText(hDlg, IDC_COMBO_TEXT2, L"unused");
+		Check(hDlg, IDC_CHK_PASTE, true);
+		Check(hDlg, IDC_CHK_BACKUP, false);
+		SendDlgCommand(hDlg, IDOK);
+		pasteChecked = ::IsDlgButtonChecked(hDlg, IDC_CHK_PASTE) == BST_CHECKED;
+		SendDlgCommand(hDlg, IDCANCEL);
+	});
+	FORWARD_WM_COMMAND(pcEditWnd->GetHwnd(), F_GREP_REPLACE_DLG, nullptr, BN_CLICKED, pcEditWnd->DispatchEvent);
+
+	EXPECT_THAT(shown, Eq(std::wstring(LS(STR_GREP_PASTE_LINECOPY))));
+	EXPECT_THAT(pasteChecked, IsFalse());
+	EXPECT_THAT(folder.ReadFile(L"a.txt"), Eq("HIT x HIT\r\nnone\r\nHIT\r\n"));
+}
+
+//! ラインモード貼り付けが可能でなければ、行コピーも普通のテキストとして置換する
+TEST_F(GrepDialogLineCopyTest, AcceptsLineCopyWhenLineModeDisabled)
+{
+	AddBasicFiles();
+	edit.m_bEnableLineModePaste = false;
+	SetLineCopy(L"Z");
+
+	dialog::ModalDialogCloser closer(L"Grep置換", [this](HWND hDlg) {
+		SetConditions(hDlg, L"HIT", L"a.txt");
+		SetText(hDlg, IDC_COMBO_TEXT2, L"unused");
+		Check(hDlg, IDC_CHK_PASTE, true);
+		Check(hDlg, IDC_CHK_BACKUP, false);
+		SendDlgCommand(hDlg, IDOK);
+	});
+	FORWARD_WM_COMMAND(pcEditWnd->GetHwnd(), F_GREP_REPLACE_DLG, nullptr, BN_CLICKED, pcEditWnd->DispatchEvent);
+
+	EXPECT_THAT(folder.ReadFile(L"a.txt"), Eq("Z x Z\r\nnone\r\nZ\r\n"));
 }
 
 //! Grep 置換: 自動判別で UTF-16(BOM 付き)のファイルを置換しても文字コードが保たれる
@@ -1230,7 +1401,7 @@ TEST_F(GrepDialogTest, FromThisTextAccepted)
 	pcEditDoc->m_cDocEditor.m_bIsDocModified = false;
 	const std::wstring fileAfterOk = dlg.m_szFile.c_str();
 	const std::wstring folderAfterOk = dlg.m_szFolder.c_str();
-	const std::wstring fileHistoryTop = GetDllShareData().m_sSearchKeywords.m_aGrepFiles[0].c_str();
+	const std::wstring fileHistoryTop = CRecentGrepFile().GetItemText(0);
 
 	bool checkedOnOpen = false;
 	std::wstring fileAfterUncheck;
@@ -1248,6 +1419,351 @@ TEST_F(GrepDialogTest, FromThisTextAccepted)
 	EXPECT_THAT(Contains(GetDocumentText(), L"a.txt"), IsFalse());
 	EXPECT_THAT(checkedOnOpen, IsTrue());
 	EXPECT_THAT(fileAfterUncheck, StrEq(L"*.*"));
+}
+
+/*!
+	キーマクロの記録中の Grep は、除外を対象ファイルに詰めて記録する(実行した Grep と同じ条件になる)
+*/
+TEST_F(GrepDialogTest, RecordedWithExcludes)
+{
+	AddBasicFiles();
+	StartRecordingKeyMacro();
+	AcceptGrepDialog([this](HWND hDlg) {
+		SetConditions(hDlg, L"HIT", L"*.txt");
+		SetText(hDlg, IDC_COMBO_EXCLUDE_FOLDER, L"sub");
+	});
+	const std::string recorded = StopRecordingKeyMacro();
+
+	EXPECT_THAT(Contains(GetDocumentText(), L"d.txt"), IsFalse());
+	EXPECT_THAT(recorded, ::testing::HasSubstr("Grep('HIT', '*.txt;#sub', "));
+}
+
+/*!
+	キーマクロの記録中に「編集中のテキストから検索」で Grep すると、記録せず、記録しないことを知らせる
+
+	FromThisTextAccepted と同じく、文書を編集済みにして Grep を新しいウィンドウで実行させ、
+	ウィンドウ数の上限のメッセージで止める。
+*/
+TEST_F(GrepDialogTest, FromThisTextNotRecorded)
+{
+	AddBasicFiles();
+	auto& nodes = GetDllShareData().m_sNodes;
+	const auto savedCount = nodes.m_nEditArrNum;
+
+	std::vector<std::wstring> shown;
+	auto pUser32 = (MockUser32*)User32::getInstance();
+	EXPECT_CALL(*pUser32, MessageBoxExW(_, _, _, _, _)).Times(2).WillRepeatedly(Invoke([&shown](HWND, LPCWSTR text, LPCWSTR, UINT, WORD) {
+		shown.emplace_back(text ? text : L"");
+		return IDOK;
+	}));
+	StartRecordingKeyMacro();
+	AcceptGrepDialog([this, &nodes](HWND hDlg) {
+		SetConditions(hDlg, L"HIT", L"*.txt");
+		Check(hDlg, IDC_CHK_FROMTHISTEXT, true);
+		SendDlgCommand(hDlg, IDC_CHK_FROMTHISTEXT);
+		nodes.m_nEditArrNum = MAX_EDITWINDOWS;
+		pcEditDoc->m_cDocEditor.m_bIsDocModified = true;
+	});
+	const std::string recorded = StopRecordingKeyMacro();
+	nodes.m_nEditArrNum = savedCount;	// 後続のテストのために戻す
+	pcEditDoc->m_cDocEditor.m_bIsDocModified = false;
+	pcEditWnd->m_cDlgGrep.m_bFromThisText = FALSE;
+
+	ASSERT_THAT(shown, ::testing::SizeIs(2));
+	EXPECT_THAT(shown[0], StrEq(LS(STR_GREP_THISTEXT_NOT_RECORDED)));
+	EXPECT_THAT(recorded, ::testing::Not(::testing::HasSubstr("Grep(")));
+}
+
+/*!
+	OK が入力の誤りで拒否されたら、文字コード・結果の出力・出力形式・出力のオプション・除外の正規表現を
+	共有設定に書かない(その後キャンセルで閉じても、ダイアログを開いたときの値のまま)
+*/
+TEST_F(GrepDialogTest, RejectedOkKeepsSavedSettings)
+{
+	auto& search = GetDllShareData().m_Common.m_sSearch;
+	using Settings = std::tuple<ECodeType, int, int, bool, bool, bool, bool>;
+	const auto fields = [&search]() {
+		return std::tie(search.m_nGrepCharSet, search.m_nGrepOutputLineType, search.m_nGrepOutputStyle,
+			search.m_bGrepOutputFileOnly, search.m_bGrepOutputBaseFolder, search.m_bGrepSeparateFolder,
+			search.m_bGrepExceptFileRegexp);
+	};
+	const Settings saved = fields();
+	const Settings initial(CODE_AUTODETECT, 1, 1, false, false, false, false);
+	fields() = initial;
+
+	const auto shown = RejectGrepDialog([this](HWND hDlg) {
+		SetConditions(hDlg, L"HIT", L"*.txt");
+		SetText(hDlg, IDC_COMBO_FOLDER, L"");
+		SelectCharset(hDlg, CODE_UTF8);
+		SelectOutputLineType(hDlg, IDC_RADIO_NOHIT);
+		SelectOutputStyle(hDlg, IDC_RADIO_OUTPUTSTYLE2);
+		Check(hDlg, IDC_CHECK_FILE_ONLY, true);
+		Check(hDlg, IDC_CHECK_BASE_PATH, true);
+		Check(hDlg, IDC_CHECK_SEP_FOLDER, true);
+		Check(hDlg, IDC_CHK_EXCLUDE_FILE_REGEXP, true);
+	});
+	const Settings after = fields();
+	fields() = saved;	// 後続のテストのために戻す
+
+	EXPECT_THAT(shown, Eq(std::wstring(LS(STR_DLGGREP4))));
+	EXPECT_THAT(after, Eq(initial));
+}
+
+/*!
+	「編集中のテキストから検索」で OK が入力の誤り(正しくない正規表現)で拒否されたとき、
+	チェックを外すと、チェックを入れる前のファイル・フォルダー・除外の値が欄に戻る
+*/
+TEST_F(GrepDialogTest, FromThisTextRestoresFieldsAfterRejectedOk)
+{
+	auto& dlg = pcEditWnd->m_cDlgGrep;
+	auto pUser32 = (MockUser32*)User32::getInstance();
+	EXPECT_CALL(*pUser32, MessageBoxExW(_, _, _, _, _)).WillOnce(Return(IDOK));
+	std::wstring file;
+	std::wstring folderText;
+	std::wstring excludeFile;
+	std::wstring excludeFolder;
+	dialog::ModalDialogCloser closer(L"Grep", [&](HWND hDlg) {
+		SetConditions(hDlg, L"(", L"*.txt");
+		SetText(hDlg, IDC_COMBO_EXCLUDE_FILE, L"*.bak");
+		SetText(hDlg, IDC_COMBO_EXCLUDE_FOLDER, L"tmp");
+		Check(hDlg, IDC_CHK_REGULAREXP, true);
+		Check(hDlg, IDC_CHK_FROMTHISTEXT, true);
+		SendDlgCommand(hDlg, IDC_CHK_FROMTHISTEXT);
+		SendDlgCommand(hDlg, IDOK);
+		Check(hDlg, IDC_CHK_FROMTHISTEXT, false);
+		SendDlgCommand(hDlg, IDC_CHK_FROMTHISTEXT);
+		file = GetText(hDlg, IDC_COMBO_FILE);
+		folderText = GetText(hDlg, IDC_COMBO_FOLDER);
+		excludeFile = GetText(hDlg, IDC_COMBO_EXCLUDE_FILE);
+		excludeFolder = GetText(hDlg, IDC_COMBO_EXCLUDE_FOLDER);
+		SendDlgCommand(hDlg, IDCANCEL);
+	});
+	FORWARD_WM_COMMAND(pcEditWnd->GetHwnd(), F_GREP_DIALOG, nullptr, BN_CLICKED, pcEditWnd->DispatchEvent);
+	dlg.m_bFromThisText = FALSE;	// 後続のテストのために戻す
+
+	EXPECT_THAT(file, StrEq(L"*.txt"));
+	EXPECT_THAT(folderText, StrEq(folder.Path().native()));
+	EXPECT_THAT(excludeFile, StrEq(L"*.bak"));
+	EXPECT_THAT(excludeFolder, StrEq(L"tmp"));
+}
+
+//! Grep 置換で OK が入力の誤り(空の検索フォルダー)で拒否されたとき、「バックアップを作る」を共有設定に書かない
+TEST_F(GrepDialogTest, ReplaceRejectedOkKeepsBackupSetting)
+{
+	auto& search = GetDllShareData().m_Common.m_sSearch;
+	const bool saved = search.m_bGrepBackup;
+	search.m_bGrepBackup = true;
+	auto pUser32 = (MockUser32*)User32::getInstance();
+	EXPECT_CALL(*pUser32, MessageBoxExW(_, _, _, _, _)).WillOnce(Return(IDOK));
+	{
+		dialog::ModalDialogCloser closer(L"Grep置換", [this](HWND hDlg) {
+			SetConditions(hDlg, L"HIT", L"*.txt");
+			SetText(hDlg, IDC_COMBO_FOLDER, L"");
+			SetText(hDlg, IDC_COMBO_TEXT2, L"REP");
+			Check(hDlg, IDC_CHK_PASTE, false);
+			Check(hDlg, IDC_CHK_BACKUP, false);
+			SendDlgCommand(hDlg, IDOK);
+			SendDlgCommand(hDlg, IDCANCEL);
+		});
+		FORWARD_WM_COMMAND(pcEditWnd->GetHwnd(), F_GREP_REPLACE_DLG, nullptr, BN_CLICKED, pcEditWnd->DispatchEvent);
+	}
+	const bool after = search.m_bGrepBackup;
+	search.m_bGrepBackup = saved;	// 後続のテストのために戻す
+
+	EXPECT_THAT(after, IsTrue());
+}
+
+//! Grep 置換: 検索キーが空なら OK を受け付けない(Grep と違い、ファイル名の一覧にはしない)。ファイルも共有の設定も変えない
+TEST_F(GrepDialogTest, ReplaceRejectsEmptyKey)
+{
+	AddBasicFiles();
+	auto& search = GetDllShareData().m_Common.m_sSearch;
+	const bool saved = search.m_bGrepBackup;
+	search.m_bGrepBackup = false;
+
+	std::wstring shown;
+	auto pUser32 = static_cast<MockUser32*>(User32::getInstance());
+	EXPECT_CALL(*pUser32, MessageBoxExW(_, _, _, _, _)).WillOnce(Invoke([&shown](HWND, LPCWSTR text, LPCWSTR, UINT, WORD) {
+		shown = text ? text : L"";
+		return IDOK;
+	}));
+	{
+		dialog::ModalDialogCloser closer(L"Grep置換", [this](HWND hDlg) {
+			SetConditions(hDlg, L"", L"a.txt");
+			SetText(hDlg, IDC_COMBO_TEXT2, L"REP");
+			Check(hDlg, IDC_CHK_PASTE, false);
+			Check(hDlg, IDC_CHK_BACKUP, true);
+			SendDlgCommand(hDlg, IDOK);
+			SendDlgCommand(hDlg, IDCANCEL);
+		});
+		FORWARD_WM_COMMAND(pcEditWnd->GetHwnd(), F_GREP_REPLACE_DLG, nullptr, BN_CLICKED, pcEditWnd->DispatchEvent);
+	}
+	const bool after = search.m_bGrepBackup;
+	search.m_bGrepBackup = saved;	// 後続のテストのために戻す
+
+	EXPECT_THAT(shown, Eq(std::wstring(LS(STR_DLGREPLC_REPSTR))));
+	EXPECT_THAT(after, IsFalse());
+	EXPECT_THAT(folder.ReadFile(L"a.txt"), Eq("HIT x HIT\r\nnone\r\nHIT\r\n"));
+	EXPECT_THAT(folder.Exists(L"a.txt.skrold"), IsFalse());
+}
+
+/*!
+	Grep 置換ダイアログは、出力のオプション 3 つ(ファイル毎最初のみ・ベースフォルダー表示・フォルダー毎に表示)を
+	共有メモリの値で始める。3 つを変えずに OK しても、共有メモリの値は変わらない(#2941)
+*/
+TEST_F(GrepDialogTest, ReplaceStartsWithSavedOutputOptions)
+{
+	AddBasicFiles();
+	auto& search = GetDllShareData().m_Common.m_sSearch;
+	//! ファイル毎最初のみ・ベースフォルダー表示・フォルダー毎に表示
+	using Flags = std::tuple<bool, bool, bool>;
+	const auto savedOf = [&search]() {
+		return Flags(search.m_bGrepOutputFileOnly, search.m_bGrepOutputBaseFolder, search.m_bGrepSeparateFolder);
+	};
+	const auto save = [&search](const Flags& flags) {
+		std::tie(search.m_bGrepOutputFileOnly, search.m_bGrepOutputBaseFolder, search.m_bGrepSeparateFolder) = flags;
+	};
+	const Flags original = savedOf();
+
+	// 2 回目は 1 回目と逆の値にする(前に開いたときの値が残っていれば失敗する)
+	for (const auto& expected : { Flags(true, false, true), Flags(false, true, false) }) {
+		ResetDocument();
+		save(expected);
+		Flags shown;
+		{
+			dialog::ModalDialogCloser closer(L"Grep置換", [this, &shown](HWND hDlg) {
+				shown = Flags(IsItemChecked(hDlg, IDC_CHECK_FILE_ONLY), IsItemChecked(hDlg, IDC_CHECK_BASE_PATH),
+					IsItemChecked(hDlg, IDC_CHECK_SEP_FOLDER));
+				SetConditions(hDlg, L"HIT", L"a.txt");
+				// SetConditions() が外した 3 つを、開いたときの表示に戻す
+				Check(hDlg, IDC_CHECK_FILE_ONLY, std::get<0>(shown));
+				Check(hDlg, IDC_CHECK_BASE_PATH, std::get<1>(shown));
+				Check(hDlg, IDC_CHECK_SEP_FOLDER, std::get<2>(shown));
+				SetText(hDlg, IDC_COMBO_TEXT2, L"REP");
+				Check(hDlg, IDC_CHK_PASTE, false);
+				Check(hDlg, IDC_CHK_BACKUP, false);
+				SendDlgCommand(hDlg, IDOK);
+			});
+			FORWARD_WM_COMMAND(pcEditWnd->GetHwnd(), F_GREP_REPLACE_DLG, nullptr, BN_CLICKED, pcEditWnd->DispatchEvent);
+		}
+		EXPECT_THAT(shown, Eq(expected));
+		EXPECT_THAT(savedOf(), Eq(expected));
+	}
+	save(original);	// 後続のテストのために戻す
+
+	// 「ファイル毎最初のみ」がオンでも、置換はファイルの中のすべての一致に行う(結果の行だけが減る)
+	EXPECT_THAT(folder.ReadFile(L"a.txt"), StrEq("REP x REP\r\nnone\r\nREP\r\n"));
+}
+
+/*!
+	SetInitialOptions() の検索の条件(コマンドラインの -GREPDLG)は、次に開くダイアログの初期値にだけ使う。
+	キャンセルしたときは共有設定に書かず、その次に開くダイアログは共有設定の値で始まる
+*/
+TEST_F(GrepDialogTest, InitialOptionsAreUsedOnceAndNotSaved)
+{
+	auto& search = GetDllShareData().m_Common.m_sSearch;
+	const auto savedSubFolder = search.m_bGrepSubFolder;
+	const auto savedOption = search.m_sSearchOption;
+	const auto savedCharSet = search.m_nGrepCharSet;
+	const auto savedLineType = search.m_nGrepOutputLineType;
+	const auto savedStyle = search.m_nGrepOutputStyle;
+	search.m_bGrepSubFolder = FALSE;
+	search.m_sSearchOption = SSearchOption(false, false, false);
+	search.m_nGrepCharSet = CODE_SJIS;
+	search.m_nGrepOutputLineType = 1;
+	search.m_nGrepOutputStyle = 1;
+
+	GrepInfo gi;
+	gi.bGrepSubFolder = true;
+	gi.sGrepSearchOption = SSearchOption(false, false, true);
+	gi.nGrepCharSet = CODE_UTF8;
+	gi.nGrepOutputLineType = 2;
+	gi.nGrepOutputStyle = 2;
+
+	//! ダイアログの表示: サブフォルダー・単語単位・文字コード・否ヒット行・出力形式 2
+	using Shown = std::tuple<bool, bool, ECodeType, bool, bool>;
+	const auto shownOf = [](HWND hDlg) {
+		const HWND hCombo = ::GetDlgItem(hDlg, IDC_COMBO_CHARSET);
+		const auto index = ::SendMessageW(hCombo, CB_GETCURSEL, 0, 0);
+		return Shown(IsItemChecked(hDlg, IDC_CHK_SUBFOLDER), IsItemChecked(hDlg, IDC_CHK_WORD),
+			ECodeType(::SendMessageW(hCombo, CB_GETITEMDATA, index, 0)),
+			IsItemChecked(hDlg, IDC_RADIO_NOHIT), IsItemChecked(hDlg, IDC_RADIO_OUTPUTSTYLE2));
+	};
+	//! 共有設定: サブフォルダー・単語単位・文字コード・結果の出力・出力形式
+	using Saved = std::tuple<bool, bool, ECodeType, int, int>;
+	const auto savedOf = [&search]() {
+		return Saved(search.m_bGrepSubFolder != FALSE, search.m_sSearchOption.bWordOnly, search.m_nGrepCharSet,
+			search.m_nGrepOutputLineType, search.m_nGrepOutputStyle);
+	};
+
+	pcEditWnd->m_cDlgGrep.SetInitialOptions(gi);
+	Shown first;
+	CancelGrepDialog([&](HWND hDlg) { first = shownOf(hDlg); });
+	const Saved afterCancel = savedOf();
+	Shown second;
+	CancelGrepDialog([&](HWND hDlg) { second = shownOf(hDlg); });
+
+	// 後続のテストのために戻す
+	search.m_bGrepSubFolder = savedSubFolder;
+	search.m_sSearchOption = savedOption;
+	search.m_nGrepCharSet = savedCharSet;
+	search.m_nGrepOutputLineType = savedLineType;
+	search.m_nGrepOutputStyle = savedStyle;
+
+	EXPECT_THAT(first, Eq(Shown(true, true, CODE_UTF8, true, true)));
+	EXPECT_THAT(afterCancel, Eq(Saved(false, false, CODE_SJIS, 1, 1)));
+	EXPECT_THAT(second, Eq(Shown(false, false, CODE_SJIS, false, false)));
+}
+
+/*!
+	SetInitialOptions() は、-GOPT の F・B・D・E(出力のオプション)も、次に開くダイアログの初期値にする(#2889)。
+	キャンセルしたときは共有設定に書かず、その次に開くダイアログは共有設定の値で始まる
+*/
+TEST_F(GrepDialogTest, InitialOptionsIncludeOutputOptions)
+{
+	auto& search = GetDllShareData().m_Common.m_sSearch;
+	const auto savedFileOnly = search.m_bGrepOutputFileOnly;
+	const auto savedBaseFolder = search.m_bGrepOutputBaseFolder;
+	const auto savedSeparateFolder = search.m_bGrepSeparateFolder;
+	const auto savedExceptRegexp = search.m_bGrepExceptFileRegexp;
+	search.m_bGrepOutputFileOnly = false;
+	search.m_bGrepOutputBaseFolder = false;
+	search.m_bGrepSeparateFolder = false;
+	search.m_bGrepExceptFileRegexp = false;
+
+	GrepInfo gi;
+	gi.bGrepOutputFileOnly = true;
+	gi.bGrepOutputBaseFolder = true;
+	gi.bGrepSeparateFolder = true;
+	gi.bGrepExceptFileRegexp = true;
+
+	//! ダイアログの表示と共有設定: ファイル毎最初のみ・ベースフォルダー表示・フォルダー毎に表示・除外ファイルを正規表現
+	using Flags = std::tuple<bool, bool, bool, bool>;
+	const auto shownOf = [](HWND hDlg) {
+		return Flags(IsItemChecked(hDlg, IDC_CHECK_FILE_ONLY), IsItemChecked(hDlg, IDC_CHECK_BASE_PATH),
+			IsItemChecked(hDlg, IDC_CHECK_SEP_FOLDER), IsItemChecked(hDlg, IDC_CHK_EXCLUDE_FILE_REGEXP));
+	};
+	const auto savedOf = [&search]() {
+		return Flags(search.m_bGrepOutputFileOnly, search.m_bGrepOutputBaseFolder,
+			search.m_bGrepSeparateFolder, search.m_bGrepExceptFileRegexp);
+	};
+
+	pcEditWnd->m_cDlgGrep.SetInitialOptions(gi);
+	Flags first;
+	CancelGrepDialog([&](HWND hDlg) { first = shownOf(hDlg); });
+	const Flags afterCancel = savedOf();
+	Flags second;
+	CancelGrepDialog([&](HWND hDlg) { second = shownOf(hDlg); });
+
+	// 後続のテストのために戻す
+	search.m_bGrepOutputFileOnly = savedFileOnly;
+	search.m_bGrepOutputBaseFolder = savedBaseFolder;
+	search.m_bGrepSeparateFolder = savedSeparateFolder;
+	search.m_bGrepExceptFileRegexp = savedExceptRegexp;
+
+	EXPECT_THAT(first, Eq(Flags(true, true, true, true)));
+	EXPECT_THAT(afterCancel, Eq(Flags(false, false, false, false)));
+	EXPECT_THAT(second, Eq(Flags(false, false, false, false)));
 }
 
 } // namespace grep_test

@@ -1,18 +1,23 @@
 ﻿/*! @file */
 /*
 	Copyright (C) 2008, kobake
-	Copyright (C) 2018-2022, Sakura Editor Organization
+	Copyright (C) 2018-2026, Sakura Editor Organization
 
 	SPDX-License-Identifier: Zlib
-*/
+ */
 #ifndef SAKURA_CCLIPBOARD_4E783022_214C_4E51_A2E0_54EC343500F6_H_
 #define SAKURA_CCLIPBOARD_4E783022_214C_4E51_A2E0_54EC343500F6_H_
 #pragma once
 
+#include "cxx/com_pointer.hpp"
+#include "mem/CNativeW.h"
+
 #include <cstdint>
 #include <limits>
 
-#include "mem/CNativeW.h"
+#include <Windows.h>
+#include <objidl.h>		// IDataObject
+#include <shellapi.h>	// HDROP
 
 /*!
  * @brief クリップボードの形式を指定するための定数
@@ -58,12 +63,47 @@ struct StdWStringBuffer : public IWBuffer {
 	std::wstring* wstr;
 };
 
+struct SCopiedText {
+	SCopiedText() = default;
+
+	SCopiedText(
+		std::wstring&& text_,
+		bool bColumnSelect_,
+		bool bLineSelect_
+	)
+		: text(std::move(text_))
+		, bColumnSelect(bColumnSelect_)
+		, bLineSelect( bLineSelect_ )
+	{
+	}
+
+	explicit operator bool() const noexcept { return !text.empty(); }
+
+	std::wstring text;
+	bool bColumnSelect = false;
+	bool bLineSelect = false;
+};
+
 //!サクラエディタ用クリップボードクラス。後々はこの中で全てのクリップボードAPIを呼ばせたい。
 class CClipboard{
 private:
 	using Me = CClipboard;
 
 public:
+	static cxx::com_pointer<IDataObject> GetOleDataObject();
+
+	static SCopiedText GetCopiedText(
+		LPDATAOBJECT pDataObject
+	);
+
+	static bool SetHtmlText(
+		const CNativeW& cmemBUf
+	);
+
+	static void SetOleDataObject(
+		LPDATAOBJECT pDataObject
+	);
+
 	//コンストラクタ・デストラクタ
 	explicit CClipboard(HWND hwnd); //!< コンストラクタ内でクリップボードが開かれる
 	CClipboard(const Me&) = delete;
@@ -78,7 +118,6 @@ public:
 
 	void Empty() const; //!< クリップボードを空にする
 	bool SetText(const wchar_t* pData, size_t nDataLen, bool bColumnSelect, bool bLineSelect, UINT uFormat = CF_ANY);   //!< テキストを設定する
-	bool SetHtmlText(const CNativeW& cmemBUf);
 	bool GetText(IWBuffer* cmemBuf, bool* pbColumnSelect, bool* pbLineSelect, const CEol& cEol, UINT uGetFormat = CF_ANY); //!< テキストを取得する
 	bool GetText(CNativeW* cmemBuf, bool* pbColumnSelect, bool* pbLineSelect, const CEol& cEol, UINT uGetFormat = CF_ANY); //!< テキストを取得する
 	bool GetText(std::wstring* cmemBuf, bool* pbColumnSelect, bool* pbLineSelect, const CEol& cEol, UINT uGetFormat = CF_ANY); //!< テキストを取得する

@@ -1,23 +1,194 @@
 ﻿/*! @file */
 /*
 	Copyright (C) 2008, kobake
-	Copyright (C) 2018-2022, Sakura Editor Organization
+	Copyright (C) 2018-2026, Sakura Editor Organization
 
 	SPDX-License-Identifier: Zlib
-*/
+ */
 
 #include "StdAfx.h"
-#include <shellapi.h>// HDROP
 #include "_os/CClipboard.h"
 
 #include "_os/CDropTarget.h"
-#include "doc/CEditDoc.h"
+#include "basis/CEol.h"
 #include "charset/CCodeMediator.h"
 #include "charset/CCodeFactory.h"
 #include "charset/CShiftJis.h"
 #include "charset/CUtf8.h"
-#include "basis/CEol.h"
+#include "doc/CEditDoc.h"
 #include "mem/CNativeA.h"
+#include "util/os/make_system_error.hpp"
+#include "util/os/Ole32.hpp"
+
+#include <set>
+
+/* static */ cxx::com_pointer<IDataObject> CClipboard::GetOleDataObject()
+{
+	auto hr = E_FAIL;
+
+	cxx::com_pointer<IDataObject> pDataObject;
+	for (int attempt = 0; attempt < CLIPBOARD_RETRY_COUNT; ++attempt) {
+		hr = Ole32::getInstance()->OleGetClipboard(&pDataObject);
+		if (SUCCEEDED(hr))
+		{
+			break;
+		}
+		
+		// If this is not the last attempt, sleep briefly before retrying
+		if (attempt < CLIPBOARD_RETRY_COUNT - 1) {
+			::Sleep(CLIPBOARD_RETRY_DELAY_MS);
+		}
+	}
+	
+	if (FAILED(hr))
+	{
+		throw cxx::make_system_error("OleGetClipboard() failed");
+	}
+
+	return pDataObject;
+}
+
+/* static */ SCopiedText CClipboard::GetCopiedText(
+	LPDATAOBJECT pDataObject
+)
+{
+	// この例外が出る場合、使い方が誤っているので、呼出元を修正すること。
+	if (!pDataObject) throw std::invalid_argument("pDataObject is required.");
+
+	const auto formats = GetAvailableClipFormats(pDataObject);
+
+	const auto isDataAvailable = [&pDataObject, &formats](CLIPFORMAT cfFormat) {
+		return
+			formats.contains(cfFormat) &&
+			IsDataAvailable(pDataObject, cfFormat);
+	};
+
+	const auto bColumnSelect = isDataAvailable(CDataObject::cfColumnSelect);
+
+	const auto bLineSelect = std::ranges::any_of(std::array{ CDataObject::cfLineSelect2, CDataObject::cfLineSelect1 }, isDataAvailable);
+
+	std::wstring buffer;
+
+	STGMEDIUM me = {};
+
+	FORMATETC fe{};
+	fe.ptd = nullptr;
+	fe.dwAspect = DVASPECT_CONTENT;
+	fe.lindex = -1;
+	fe.tymed = TYMED_HGLOBAL;
+
+	// ドキュメントの文字コードが SJIS の場合、CF_TEXT 形式の取得を試みる。
+	// この取得条件は仮置き。あとで仕様を精査する。
+	if (ECodeType::CODE_SJIS == GetDocument()->GetDocumentEncoding() &&
+		isDataAvailable(CF_TEXT))
+	{
+		fe.cfFormat = CF_LOCALE;
+
+		const auto lcidJaJP = MAKELCID(MAKELANGID(LANG_JAPANESE, SUBLANG_JAPANESE_JAPAN), SORT_DEFAULT);
+
+		LCID lcid = ::GetUserDefaultLCID();
+
+		if (isDataAvailable(CF_LOCALE) &&
+			SUCCEEDED(pDataObject->GetData(&fe, &me)))
+		{
+			auto mem = cxx::GlobalData<LCID>{ me.hGlobal };
+			lcid = mem.value();
+			mem.release();
+
+			// IDataObjectが確保したストレージを解放する
+			::ReleaseStgMedium(&me);
+		}
+
+		fe.cfFormat = CF_TEXT;
+
+		// CF_LOCALEが存在しない、または、ロケールが日本語の場合
+		if (lcidJaJP == lcid &&
+			SUCCEEDED(pDataObject->GetData(&fe, &me)))
+		{
+			auto mem = cxx::GlobalString{ me.hGlobal };
+			if (auto convResult = CCodeFactory::LoadFromCode(ECodeType::CODE_SJIS, mem.string());
+				RESULT_COMPLETE == convResult.result)
+			{
+				buffer = std::move(convResult.destination);
+			}
+			mem.release();
+
+			// IDataObjectが確保したストレージを解放する
+			::ReleaseStgMedium(&me);
+		}
+	}
+
+	fe.cfFormat = CDataObject::cfSakuraClip;
+
+	// CF_TEXTを取得できなかった、かつ、独自形式が存在する場合
+	if (buffer.empty() &&
+		isDataAvailable(CDataObject::cfSakuraClip) &&
+		SUCCEEDED(pDataObject->GetData(&fe, &me)))
+	{
+		auto mem = cxx::GlobalSakura{ me.hGlobal };
+		buffer = mem.wstring();
+		mem.release();
+
+		// IDataObjectが確保したストレージを解放する
+		::ReleaseStgMedium(&me);
+	}
+
+	fe.cfFormat = CF_UNICODETEXT;
+
+	// CF_TEXTも独自形式も取得できなかった場合
+	if (buffer.empty() &&
+		SUCCEEDED(pDataObject->GetData(&fe, &me)))
+	{
+		auto mem = cxx::GlobalWString{ me.hGlobal };
+		auto wstr = mem.wstring();
+		if (auto convResult = CCodeFactory::LoadFromCode(ECodeType::CODE_UTF16LE, std::string_view{ LPCSTR(wstr.c_str()), wstr.length() * sizeof(WCHAR) });
+			RESULT_COMPLETE == convResult.result)
+		{
+			buffer = std::move(convResult.destination);
+		}
+		mem.release();
+
+		// IDataObjectが確保したストレージを解放する
+		::ReleaseStgMedium(&me);
+	}
+
+	return SCopiedText{
+		std::move(buffer),
+		bColumnSelect,
+		bLineSelect
+	};
+}
+
+/* static */ void CClipboard::SetOleDataObject(
+	LPDATAOBJECT pDataObject
+)
+{
+	// この例外が出る場合、使い方が誤っているので、呼出元を修正すること。
+	if (!pDataObject) throw std::invalid_argument("pDataObject is required.");
+
+	// この例外が出る場合、使い方が誤っているので、呼出元を修正すること。
+	if (const auto formats = GetAvailableClipFormats(pDataObject); formats.empty()) throw std::invalid_argument("pDataObject have no contents.");
+
+	auto hr = E_FAIL;
+
+	for (int attempt = 0; attempt < CLIPBOARD_RETRY_COUNT; ++attempt) {
+		hr = Ole32::getInstance()->OleSetClipboard(pDataObject);
+		if (SUCCEEDED(hr))
+		{
+			break;
+		}
+		
+		// If this is not the last attempt, sleep briefly before retrying
+		if (attempt < CLIPBOARD_RETRY_COUNT - 1) {
+			::Sleep(CLIPBOARD_RETRY_DELAY_MS);
+		}
+	}
+	
+	if (FAILED(hr))
+	{
+		throw cxx::make_system_error("OleSetClipboard() failed");
+	}
+}
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 //               コンストラクタ・デストラクタ                  //
@@ -232,12 +403,8 @@ bool CClipboard::SetText(
 	return true;
 }
 
-bool CClipboard::SetHtmlText(const CNativeW& cmemBUf)
+/* static */ bool CClipboard::SetHtmlText(const CNativeW& cmemBUf)
 {
-	if( !m_bOpenResult ){
-		return false;
-	}
-
 	CNativeA cmemUtf8;
 	CUtf8().UnicodeToCode(cmemBUf, cmemUtf8._GetMemory());
 
@@ -252,27 +419,53 @@ bool CClipboard::SetHtmlText(const CNativeW& cmemBUf)
 	CNativeA cmemFooter;
 	cmemFooter.AppendString("\r\n<!--EndFragment-->\r\n</body></html>\r\n");
 
-	HGLOBAL hgClipText = nullptr;
 	size_t nLen = cmemHeader.GetStringLength() + cmemUtf8.GetStringLength() + cmemFooter.GetStringLength();
 	//領域確保
-	hgClipText = ::GlobalAlloc(
-		GMEM_MOVEABLE | GMEM_DDESHARE,
-		nLen + 1
-	);
-	if( !hgClipText ) return false;
+	auto mem = cxx::GlobalString{ nLen + 1 };
 
 	//確保した領域にデータをコピー
-	char* pszClip = static_cast<char*>(::GlobalLock(hgClipText));
-	memcpy_raw( pszClip, cmemHeader.GetStringPtr(), cmemHeader.GetStringLength() );	//データ
-	memcpy_raw( pszClip + cmemHeader.GetStringLength(), cmemUtf8.GetStringPtr(), cmemUtf8.GetStringLength() );	//データ
-	memcpy_raw( pszClip + cmemHeader.GetStringLength() + cmemUtf8.GetStringLength(), cmemFooter.GetStringPtr(), cmemFooter.GetStringLength() );	//データ
-	pszClip[nLen] = '\0';				//終端ヌル
-	::GlobalUnlock( hgClipText );
+	mem.Lock([&](LPSTR pStr, size_t cbSize) {
+		strncpy_s(pStr, cbSize, cmemHeader.GetStringPtr(), cmemHeader.GetStringLength());
+		strncat_s(pStr, cbSize, cmemUtf8.GetStringPtr(), cmemUtf8.GetStringLength());
+		strncat_s(pStr, cbSize, cmemFooter.GetStringPtr(), cmemFooter.GetStringLength());
+		return true;
+	});
+
+	// データオブジェクトを作成する
+	cxx::com_pointer<IDataObject> data;
+
+	if (FAILED(::SHCreateDataObject(
+        nullptr, 0, nullptr, nullptr,
+        IID_PPV_ARGS(&data))))
+	{
+		return false;
+	}
+
+	// データオブジェクトにHTMLを設定する
+	const auto uFormat = static_cast<CLIPFORMAT>(::RegisterClipboardFormatW(L"HTML Format"));
+
+	FORMATETC fe{ uFormat, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+
+	STGMEDIUM me{};
+	me.tymed = TYMED_HGLOBAL;
+	me.hGlobal = mem.release();
+
+	if (FAILED(data->SetData(&fe, &me, TRUE))) return false;
 
 	//クリップボードに設定
-	UINT uFormat = ::RegisterClipboardFormat( L"HTML Format" );
-	SetClipboardData( uFormat, hgClipText );
-	return true;
+	bool bRet = true;
+
+	try
+	{
+		// クリップボードに設定する
+		CClipboard::SetOleDataObject(data);
+	}
+	catch (const std::system_error&)
+	{
+		bRet = false;
+	}
+
+	return bRet;
 }
 
 /*! テキストを取得する
@@ -677,15 +870,27 @@ bool CClipboard::GetClipboardByFormat(CNativeW& mem, const wchar_t* pFormatName,
 	return false;
 }
 
-//! クリップボード内に、サクラエディタで扱えるデータがあればtrue
-bool CClipboard::HasValidData()
+/*!
+ * @brief クリップボード内に扱えるデータがあるか調べる
+ *
+ * @retval true  サクラエディタで扱えるデータがある
+ * @retval false サクラエディタで扱えるデータがない
+ *
+ * *date 2008/09/10 bosagami パス貼り付け対応
+ */
+/* static */ bool CClipboard::HasValidData()
 {
 	//扱える形式が１つでもあればtrue
 	if(::IsClipboardFormatAvailable(CF_OEMTEXT))return true;
 	if(::IsClipboardFormatAvailable(CF_UNICODETEXT))return true;
 	if(::IsClipboardFormatAvailable(GetSakuraFormat()))return true;
-	/* 2008.09.10 bosagami パス貼り付け対応 */
-	if(::IsClipboardFormatAvailable(CF_HDROP))return true;
+
+	// CF_HDROP形式には通常、コピーされたファイルのフルパスが入っている。
+	//
+	// ドラッグ＆ドロップの受け入れ時は「フルパスをどう扱うか？」をユーザーに決めて貰う仕様にしているが
+	// ここで単純に「データあり」とすると「固定でフルパスとして扱う」のようにせざるを得ず
+	// 無駄な設定項目が増えていく結果になりかねないため、扱える形式にカウントしないよう変更した。
+
 	return false;
 }
 

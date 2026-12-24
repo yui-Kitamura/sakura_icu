@@ -130,6 +130,8 @@ const EFunctionCode pnFuncList_Edit[] = {	//Oct. 16, 2000 JEPRO 変数名変更(
 	F_CUT_LINE			,	//行切り取り(折り返し単位)
 	F_DELETE_LINE		,	//行削除(折り返し単位)
 	F_DUPLICATELINE		,	//行の二重化(折り返し単位)
+	F_MOVELINE_UP		,	//行を上へ移動(改行単位)
+	F_MOVELINE_DOWN		,	//行を下へ移動(改行単位)
 	F_INDENT_TAB		,	//TABインデント
 	F_UNINDENT_TAB		,	//逆TABインデント
 	F_INDENT_SPACE		,	//SPACEインデント
@@ -962,11 +964,42 @@ int FuncID_To_HelpContextID( EFunctionCode nFuncID )
 	}
 }
 
+/*!
+	@brief Grep の実行中に使えない機能か
+
+	文書を書き換えるコマンド(CEditDoc::IsModificationCommand())と、保存などの書き換えの機能。
+*/
+static bool IsForbiddenWhileGrep( EFunctionCode nId )
+{
+	if( CEditDoc::IsModificationCommand( nId ) ){
+		return true;
+	}
+
+	switch( nId ){
+	case F_FILESAVE:
+	case F_FILESAVEAS_DIALOG:
+	case F_FILESAVEAS:
+	case F_FILESAVE_QUIET:
+	case F_FILESAVECLOSE:
+	case F_INSFILE:
+	case F_INSBOXTEXT:
+	case F_CTRL_CODE:
+	case F_RECONVERT:
+		return true;
+	default:
+		return false;
+	}
+}
+
 /* 機能が利用可能か調べる */
 bool IsFuncEnable( const CEditDoc* pcEditDoc, const DLLSHAREDATA* pShareData, EFunctionCode nId )
 {
 	/* 書き換え禁止のときを一括チェック */
 	if( pcEditDoc->IsModificationForbidden( nId ) )
+		return false;
+
+	/* Grep の実行中は、結果の文書を書き換える機能と保存を使えない */
+	if( CGrepAgent::IsRunning() && IsForbiddenWhileGrep( nId ) )
 		return false;
 
 	switch( nId ){
@@ -1068,6 +1101,7 @@ bool IsFuncEnable( const CEditDoc* pcEditDoc, const DLLSHAREDATA* pShareData, EF
 	case F_1PageDown_BOX:
 	case F_GOFILETOP_BOX:
 	case F_GOFILEEND_BOX:
+	case F_INSBOXTEXT:
 		if( pShareData->m_Common.m_sView.m_bFontIs_FIXED_PITCH ){	/* 現在のフォントは固定幅フォントである */
 			return true;
 		}else{
@@ -1296,9 +1330,10 @@ bool IsFuncChecked( const CEditDoc* pcEditDoc, const DLLSHAREDATA* pShareData, E
 	// Mar. 6, 2002 genta
 	case F_VIEWMODE:			return CAppMode::getInstance()->IsViewMode(); //ビューモード
 	//	From Here 2003.06.23 Moca
-	case F_CHGMOD_EOL_CRLF:		return EEolType::cr_and_lf == pcEditDoc->m_cDocEditor.GetNewLineCode();
-	case F_CHGMOD_EOL_LF:		return EEolType::line_feed == pcEditDoc->m_cDocEditor.GetNewLineCode();
-	case F_CHGMOD_EOL_CR:		return EEolType::carriage_return == pcEditDoc->m_cDocEditor.GetNewLineCode();
+	case F_CHGMOD_EOL_CRLF:
+	case F_CHGMOD_EOL_LF:
+	case F_CHGMOD_EOL_CR:
+		return CEol::FromFuctionCode(nId) == GetDocEditor().GetNewLineCode();
 	//	To Here 2003.06.23 Moca
 	//	2003.07.21 genta
 	case F_CHGMOD_INS:			return pcEditDoc->m_cDocEditor.IsInsMode();	//	Oct. 2, 2005 genta 挿入モードはドキュメント毎に補完するように変更した

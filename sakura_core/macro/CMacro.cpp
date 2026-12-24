@@ -39,34 +39,321 @@
 #include "util/shell.h"
 #include "util/ole_convert.h"
 #include "util/os.h"
+#include "util/os/User32.hpp"
 #include "uiparts/CWaitCursor.h"
 #include "CSelectLang.h"
 #include "config/app_constants.h"
 #include "_os/CClipboard.h"
 
-CMacro::CMacro( EFunctionCode nFuncID )
+bool isNumericString(
+	std::wstring_view work
+)
 {
-	m_nFuncID = nFuncID;
-	m_pNext = nullptr;
-	m_pParamTop = m_pParamBot = nullptr;
+	const auto firstCh = work.front();
+	return
+		WCODE::Is09(firstCh) ||
+		(L'-' == firstCh && 1 < work.length() && WCODE::Is09(work[1]));
 }
 
-CMacro::~CMacro( void )
+bool isQuotedString(
+	std::wstring_view work
+)
 {
-	ClearMacroParam();
+	const auto firstCh = work.front();
+	return
+		L'\'' == firstCh ||
+		L'\"' == firstCh;
 }
 
-void CMacro::ClearMacroParam()
+/*!
+ * @brief 文字列の先頭の空白を削除する
+ */
+void ltrim(
+	std::wstring_view& work
+)
 {
-	CMacroParam* p = m_pParamTop;
-	CMacroParam* del_p;
-	while (p){
-		del_p = p;
-		p = p->m_pNext;
-		delete del_p;
+	if (const auto p0 = work.find_first_not_of(L"\t ");
+		std::wstring_view::npos != p0 &&
+		p0)
+	{
+		work.remove_prefix(p0);
 	}
-	m_pParamTop = nullptr;
-	m_pParamBot = nullptr;
+}
+
+/* static */ int CMacroParam::ParseIntParam(
+	std::wstring_view source,
+	size_t& consumed
+)
+{
+	auto work{ source };
+
+	size_t off = L'-' == work.front() ? 1 : 0;
+	consumed = work.find_first_not_of(L"0123456789", off);
+	if (std::wstring_view::npos == consumed) throw std::system_error(std::make_error_code(std::errc::not_supported), "unexpected.");
+
+	const std::wstring numeric{ work.substr(0, consumed) };
+	return std::stoi(numeric);
+}
+
+/* static */ std::wstring CMacroParam::ParseStringParam(
+	std::wstring_view source,
+	size_t& consumed
+)
+{
+	const std::unordered_map<std::wstring_view, wchar_t> map{
+		{ LR"(\')",		L'\'' },
+		{ LR"(\")",		L'\"' },
+		{ LR"(\\)",		L'\\' },
+		{ LR"(\n)",		L'\n' },
+		{ LR"(\r)",		L'\r' },
+		{ LR"(\t)",		L'\t' },
+	};
+
+	// 作業用の文字列参照を作る
+	auto work{ source };
+
+	// 引用符を外すために、先頭の文字を取得する
+	const auto& firstCh = work.front();
+
+	bool escaping = false;
+	
+	// エスケープされていない末尾引用符を検出する
+	const auto found = std::ranges::adjacent_find(
+		work,
+		[firstCh, &escaping] (wchar_t prev, wchar_t next) {
+		const auto ret =
+			(
+				(!escaping && L'\\' != prev) ||
+				(escaping && L'\\' == prev)
+			) &&
+			firstCh == next;
+
+		escaping =
+			prev == next &&
+			L'\\' == prev;
+
+		return ret;
+	});
+
+	// 末尾引用符を検出できなかった場合、エラーとする
+	if (found == work.end()) throw std::system_error(std::make_error_code(std::errc::not_supported), "unexpected.");
+
+	consumed = std::distance(work.begin(), found) + 2;
+
+	// シングルクォートの囲みを外す
+	work = work.substr(1, consumed - 2);
+
+	std::wstring buffer;
+
+	while (!work.empty()) {
+		// エスケープシーケンス以外と最後の1文字はそのまま出力する
+		if (L'\\' != work.front() ||
+			1 == work.length())
+		{
+			buffer += work.front();
+			work.remove_prefix(1);
+			continue;
+		}
+
+		// "\uXXXX" のような形式のエスケープシーケンスを処理する
+		if (6 <= work.length() &&
+			work.starts_with(L"\\u"))
+		{
+			size_t idx = 0;
+			auto ch = std::stoi(std::wstring{ work.substr(2, 4) }, &idx, 16);
+			buffer += static_cast<wchar_t>(ch);
+			work.remove_prefix(6);
+			continue;
+		}
+
+		// それ以外のエスケープシーケンスは、2文字目までを取り出してマップにあるか確認する
+		if (work.length() < 2) throw std::system_error(std::make_error_code(std::errc::not_supported), "unexpected.");
+
+		// マップにある文字
+		if (const auto escaped = work.substr(0, 2);
+			map.contains(escaped))
+		{
+			buffer += map.at(escaped);
+		}
+		// マップにない文字
+		else
+		{
+			buffer.append(work, 0, 2);
+		}
+
+		work.remove_prefix(2);
+	}
+
+	return buffer;
+}
+
+std::wstring CMacroParam::str() const
+{
+	if (EMacroParamTypeNull == m_eType) return L"";
+
+	if (EMacroParamTypeInt == m_eType)
+		return m_Data;
+
+	const std::unordered_map<wchar_t, std::wstring> map{
+		{ L'\'',	 LR"(\')" },
+		{ L'\\',	 LR"(\\)" },
+		{ L'\n',	 LR"(\n)" },
+		{ L'\r',	 LR"(\r)" },
+		{ L'\t',	 LR"(\t)" },
+		{ L'\u007f', LR"(\u007f)" },
+		{ L'\u0085', LR"(\u0085)" },
+		{ L'\u2028', LR"(\u2028)" },
+		{ L'\u2029', LR"(\u2029)" },
+	};
+
+	std::wstring buffer{};
+	buffer.reserve(m_Data.length());
+
+	for (const auto& c : m_Data) {
+		if (map.contains(c)) {
+			buffer += map.at(c);
+		} else if (c < 0x20) {
+			buffer += std::format(L"\\u{:04x}", static_cast<int>(c));
+		} else {
+			buffer += c;
+		}
+	}
+
+	// シングルクォートで囲む
+	return std::format(L"'{:s}'", buffer);
+}
+
+/* static */ std::unique_ptr<CMacro> CMacro::ParseMacro(
+	std::wstring_view source,
+	ptrdiff_t& index,
+	std::span<WCHAR> szFuncName,
+	int& nArgs,
+	WCHAR& quoteChar
+)
+{
+	std::wstring argsBuffer(source.length(), L'\0');
+
+	// 関数名と引数を分ける
+	if (2 != ::swscanf_s(
+		source.data(),
+		L"%[^\t (](%[^\n]",
+		szFuncName.data(), unsigned(std::size(szFuncName)),
+		argsBuffer.data(), unsigned(std::size(argsBuffer))
+	))
+	{
+		// L"Line %d: Column %d: Syntax Error\n"
+		throw std::system_error(STR_ERR_DLGKEYMACMGR7, std::iostream_category(), "failed to parse macro.");
+	}
+
+	StaticString<256, false> szFuncNameJapanese{};
+
+	/* 関数名→機能ID，機能名日本語 */
+	const auto nFuncID = CSMacroMgr::GetFuncInfoByName(nullptr, std::data(szFuncName), szFuncNameJapanese);
+	const auto mInfo = CSMacroMgr::GetFuncInfoByID(nFuncID);
+	if (!mInfo)
+	{
+		// L"Line %d: %lsは存在しない関数です．\n"
+		throw std::system_error(STR_ERR_DLGKEYMACMGR8, std::iostream_category(), "failed to parse macro.");
+	}
+
+	const auto baseOffset = (int)cxx::strnlen(szFuncName.data(), szFuncName.size()) + 1;
+
+	const auto types = mInfo->m_varArguments;
+
+	auto macro = std::make_unique<CMacro>(nFuncID);
+
+	nArgs = 0;
+
+	std::wstring_view work{ argsBuffer };
+
+	while (!work.empty()) {
+		// 先頭の空白を読み飛ばす
+		ltrim(work);
+
+		// 解析位置を更新する
+		index = baseOffset + static_cast<int>(work.data() - argsBuffer.c_str());
+
+		if (std::size(types) <= nArgs){
+			// L"Line %d: Column %d: 引数が多すぎます\n"
+			throw std::system_error(STR_ERR_DLGKEYMACMGR3, std::iostream_category(), "failed to parse macro.");
+		}
+
+		const auto& type = types[nArgs];
+
+		// 引用符で始まるものは文字列
+		if (isQuotedString(work))
+		{
+			quoteChar = work.front();
+
+			if (type != VT_BSTR &&
+				type != VT_EMPTY)
+			{
+				// L"Line %d: Column %d\r\n関数%lsの%d番目の引数に文字列は置けません．"
+				throw std::system_error(STR_ERR_DLGKEYMACMGR4, std::iostream_category(), "failed to parse macro.");
+			}
+
+			try {
+				size_t p1 = 0;
+				macro->AddStringParam(CMacroParam::ParseStringParam(work, p1));	//	引数を文字列として追加
+				work.remove_prefix(p1);
+			}
+			catch (const std::system_error&)
+			{
+				// L"Line %d:\r\n関数%lsの%d番目の引数の終わりに%lcがありません．"
+				throw std::system_error(STR_ERR_DLGKEYMACMGR5, std::iostream_category(), "failed to parse macro.");
+			}
+		}
+		// 数字または-で始まるものは数値
+		else if (isNumericString(work))
+		{
+			if (type != VT_I4 &&
+				type != VT_EMPTY)
+			{
+				// L"Line %d: Column %d\r\n関数%lsの%d番目の引数に数値は置けません．"
+				throw std::system_error(STR_ERR_DLGKEYMACMGR6, std::iostream_category(), "failed to parse macro.");
+			}
+
+			size_t p1 = 0;
+			macro->AddIntParam(CMacroParam::ParseIntParam(work, p1));	//	引数を数字として追加
+			work.remove_prefix(p1);
+		}
+		// 閉じ括弧を検出したら解析終了
+		else if (!work.empty() &&
+			L')' == work.front())
+		{
+			break;
+		}
+		// それ以外なら構文エラー
+		else
+		{
+			// L"Line %d: Column %d: Syntax Error\n"
+			throw std::system_error(STR_ERR_DLGKEYMACMGR7, std::iostream_category(), "failed to parse macro.");
+		}
+ 
+		// 先頭の空白を読み飛ばす
+		ltrim(work);
+
+		if (const auto firstCh = work.front();
+			L',' == firstCh)
+		{
+			++nArgs;
+
+			work.remove_prefix(1);
+		}
+	}
+
+	return macro;
+}
+
+CMacro::CMacro(
+	EFunctionCode eFuncID
+)
+	: m_nFuncID(eFuncID)
+{
+}
+
+CMacro::~CMacro()
+{
 	return;
 }
 
@@ -207,45 +494,18 @@ void CMacro::AddLParam( const LPARAM* lParams, const CEditView* pcEditView )
 	case F_GREP_REPLACE:
 	case F_GREP:
 		{
-			CDlgGrep* pcDlgGrep;
-			CDlgGrepReplace* pcDlgGrepRep;
-			if( F_GREP == m_nFuncID ){
-				pcDlgGrep = &GetEditWnd().m_cDlgGrep;
-				pcDlgGrepRep = nullptr;
-				AddStringParam( pcDlgGrep->m_strText.c_str() );
-			}else{
-				pcDlgGrep = pcDlgGrepRep = &GetEditWnd().m_cDlgGrepReplace;
-				AddStringParam( pcDlgGrep->m_strText.c_str() );
-				AddStringParam( GetEditWnd().m_cDlgGrepReplace.m_strText2.c_str() );
+			// 実行する Grep と同じ入力一式から記録する(除外は対象ファイルに詰めた形になる)
+			// Grep置換は、CDlgGrepReplace::MakeGrepInfo() が置換の項目を足す
+			const CDlgGrep& cDlgGrep = ( F_GREP == m_nFuncID ) ? GetEditWnd().m_cDlgGrep : GetEditWnd().m_cDlgGrepReplace;
+			const GrepInfo gi = cDlgGrep.MakeGrepInfo();
+			AddStringParam( gi.cmGrepKey.GetStringPtr() );
+			if( gi.bGrepReplace ){
+				AddStringParam( gi.cmGrepRep.GetStringPtr() );
 			}
-			AddStringParam( GetDllShareData().m_sSearchKeywords.m_aGrepFiles[0] );	//	lParamを追加。
-			AddStringParam( GetDllShareData().m_sSearchKeywords.m_aGrepFolders[0] );	//	lParamを追加。
-
-			LPARAM lFlag = 0x00;
-			lFlag |= GetDllShareData().m_Common.m_sSearch.m_bGrepSubFolder				? 0x01 : 0x00;
-			//			この編集中のテキストから検索する(0x02.未実装)
-			lFlag |= pcDlgGrep->m_sSearchOption.bLoHiCase		? 0x04 : 0x00;
-			lFlag |= pcDlgGrep->m_sSearchOption.bRegularExp	? 0x08 : 0x00;
-			lFlag |= (GetDllShareData().m_Common.m_sSearch.m_nGrepCharSet == CODE_AUTODETECT) ? 0x10 : 0x00;	//	2002/09/21 Moca 下位互換性のための処理
-			lFlag |= GetDllShareData().m_Common.m_sSearch.m_nGrepOutputLineType == 1	? 0x20 : 0x00;
-			lFlag |= GetDllShareData().m_Common.m_sSearch.m_nGrepOutputLineType == 2	? 0x400000 : 0x00;	// 2014.09.23 否ヒット行
-			lFlag |= (GetDllShareData().m_Common.m_sSearch.m_nGrepOutputStyle == 2)		? 0x40 : 0x00;	//	CShareDataに入れなくていいの？
-			lFlag |= (GetDllShareData().m_Common.m_sSearch.m_nGrepOutputStyle == 3)		? 0x80 : 0x00;
-			ECodeType code = GetDllShareData().m_Common.m_sSearch.m_nGrepCharSet;
-			if( IsValidCodeType(code) || CODE_AUTODETECT == code ){
-				lFlag |= code << 8;
-			}
-			lFlag |= pcDlgGrep->m_sSearchOption.bWordOnly								? 0x10000 : 0x00;
-			lFlag |= GetDllShareData().m_Common.m_sSearch.m_bGrepOutputFileOnly			? 0x20000 : 0x00;
-			lFlag |= GetDllShareData().m_Common.m_sSearch.m_bGrepOutputBaseFolder		? 0x40000 : 0x00;
-			lFlag |= GetDllShareData().m_Common.m_sSearch.m_bGrepSeparateFolder			? 0x80000 : 0x00;
-			lFlag |= GetDllShareData().m_Common.m_sSearch.m_bGrepExceptFileRegexp		? 0x800000 : 0x00;
-			if( F_GREP_REPLACE == m_nFuncID ){
-				lFlag |= pcDlgGrepRep->m_bPaste											? 0x100000 : 0x00;
-				lFlag |= GetDllShareData().m_Common.m_sSearch.m_bGrepBackup				? 0x200000 : 0x00;
-			}
-			AddIntParam( lFlag );
-			AddIntParam( code );
+			AddStringParam( gi.cmGrepFile.GetStringPtr() );
+			AddStringParam( gi.cmGrepFolder.GetStringPtr() );
+			AddIntParam( MakeGrepFlag( gi ) );
+			AddIntParam( gi.nGrepCharSet );
 		}
 		break;
 	/*	数値パラメータを追加 */
@@ -256,16 +516,7 @@ void CMacro::AddLParam( const LPARAM* lParams, const CEditView* pcEditView )
 	case F_CHGMOD_EOL:
 		{
 			// EOLタイプ値をマクロ引数値に変換する	// 2009.08.18 ryoji
-			int nFlag;
-			switch( static_cast<EEolType>(lParam) ){
-			case EEolType::cr_and_lf:			nFlag = 1; break;
-			case EEolType::line_feed:			nFlag = 3; break;
-			case EEolType::carriage_return:		nFlag = 4; break;
-			case EEolType::next_line:			nFlag = 5; break;
-			case EEolType::line_separator:		nFlag = 6; break;
-			case EEolType::paragraph_separator:	nFlag = 7; break;
-			default:							nFlag = 0; break;
-			}
+			const auto nFlag = CEol::ToIndex(EEolType(lParam));
 			AddIntParam( nFlag );
 		}
 		break;
@@ -305,67 +556,18 @@ void CMacro::AddLParam( const LPARAM* lParams, const CEditView* pcEditView )
 	}
 }
 
-void CMacroParam::SetStringParam( const WCHAR* szParam, int nLength )
-{
-	Clear();
-	int nLen;
-	if( nLength == -1 ){
-		nLen = (int)wcslen( szParam );
-	}else{
-		nLen = nLength;
-	}
-	m_pData = new WCHAR[nLen + 1];
-	wmemcpy( m_pData, szParam, nLen );
-	m_pData[nLen] = L'\0';
-	m_nDataLen = nLen;
-	m_eType = EMacroParamTypeStr;
-}
-
-void CMacroParam::SetIntParam( const int nParam )
-{
-	Clear();
-	m_pData = new WCHAR[16];	//	数値格納（最大16桁）用
-	_itow(nParam, m_pData, 10);
-	m_nDataLen = (int)wcslen(m_pData);
-	m_eType = EMacroParamTypeInt;
-}
-
 /*	引数に文字列を追加。
 */
-void CMacro::AddStringParam( const WCHAR* szParam, int nLength )
+void CMacro::AddStringParam(std::wstring_view szParam)
 {
-	CMacroParam* param = new CMacroParam();
-
-	param->SetStringParam( szParam, nLength );
-
-	//	リストの整合性を保つ
-	if (m_pParamTop){
-		m_pParamBot->m_pNext = param; 
-		m_pParamBot = param;
-	}
-	else {
-		m_pParamTop = param;
-		m_pParamBot = m_pParamTop;
-	}
+	m_Params.emplace_back(szParam);
 }
 
 /*	引数に数値を追加。
 */
 void CMacro::AddIntParam( const LPARAM lParam )
 {
-	CMacroParam* param = new CMacroParam();
-
-	param->SetIntParam( int(lParam) );
-
-	//	リストの整合性を保つ
-	if (m_pParamTop){
-		m_pParamBot->m_pNext = param; 
-		m_pParamBot = param;
-	}
-	else {
-		m_pParamTop = param;
-		m_pParamBot = m_pParamTop;
-	}
+	m_Params.emplace_back(lParam);
 }
 
 /**	コマンドを実行する（pcEditView->GetCommander().HandleCommandを発行する）
@@ -388,43 +590,13 @@ bool CMacro::Exec( CEditView* pcEditView, int flags ) const
 	const WCHAR* paramArr[maxArg] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
 	int paramLenArr[maxArg] = {0, 0, 0, 0, 0, 0, 0, 0};
 
-	CMacroParam* p = m_pParamTop;
 	int i = 0;
-	for (i = 0; i < maxArg; i++) {
-		if (!p) break;	//	pが無ければbreak;
-		paramArr[i] = p->m_pData;
-		paramLenArr[i] = (int)wcslen(paramArr[i]);
-		p = p->m_pNext;
+	for (auto it = m_Params.begin(); it != m_Params.end(); ++it, ++i) {
+		paramArr[i] = it->m_Data.c_str();
+		paramLenArr[i] = (int)it->m_Data.length();
 	}
+
 	return CMacro::HandleCommand(pcEditView, (EFunctionCode)(m_nFuncID | flags), paramArr, paramLenArr, i);
-}
-
-WCHAR* CMacro::GetParamAt(CMacroParam* p, int index)
-{
-	CMacroParam* x = p;
-	int i = 0;
-	while(i < index){
-		if( x == nullptr ){
-			return nullptr;
-		}
-		x = x->m_pNext;
-		i++;
-	}
-	if( x == nullptr ){
-		return nullptr;
-	}
-	return x->m_pData;
-}
-
-int CMacro::GetParamCount() const
-{
-	CMacroParam* p = m_pParamTop;
-	int n = 0;
-	while( p ){
-		n++;
-		p = p->m_pNext;
-	}
-	return n;
 }
 
 static inline int wtoi_def( const WCHAR* arg, int def_val )
@@ -443,70 +615,46 @@ static inline const WCHAR* wtow_def( const WCHAR* arg, const WCHAR* def_val )
 	のように。
 	AddLParam以外にCKeyMacroMgr::LoadKeyMacroによってもCMacroが作成される点に注意
 */
-void CMacro::Save( HINSTANCE hInstance, CTextOutputStream& out ) const
+void CMacro::Save(
+	HINSTANCE hInstance [[maybe_unused]],
+	CTextOutputStream& out
+) const
 {
-	WCHAR			szFuncName[1024];
-	WCHAR			szFuncNameJapanese[500];
-	int				nTextLen;
-	const WCHAR*	pText;
-	CNativeW		cmemWork;
-	int nFuncID = m_nFuncID;
+	StaticString<1024> szFuncName;
+	StaticString<500> szFuncNameJapanese;
 
-	/* 2002.2.2 YAZAKI CSMacroMgrに頼む */
-	if (CSMacroMgr::GetFuncInfoByID( hInstance, nFuncID, szFuncName, szFuncNameJapanese)){
-		// 2014.01.24 Moca マクロ書き出しをm_eTypeを追加して統合
-		out.WriteF( L"%ls(", szFuncName ); // 2014.12.25 Moca "S_"を削除
-		CMacroParam* pParam = m_pParamTop;
-		while( pParam ){
-			if( pParam != m_pParamTop ){
-				out.WriteString( L", " );
-			}
-			switch( pParam->m_eType ){
-			case EMacroParamTypeInt:
-				out.WriteString( pParam->m_pData );
-				break;
-			case EMacroParamTypeStr:
-				pText = pParam->m_pData;
-				nTextLen = pParam->m_nDataLen;
-				cmemWork.SetString( pText, nTextLen );
-				cmemWork.Replace( L"\\", L"\\\\" );
-				cmemWork.Replace( L"\'", L"\\\'" );
-				cmemWork.Replace( L"\r", L"\\r" );
-				cmemWork.Replace( L"\n", L"\\n" );
-				cmemWork.Replace( L"\t", L"\\t" );
-				cmemWork.Replace( L"\0", 1, L"\\u0000", 6 );
-				cmemWork.Replace( L"\u0085", L"\\u0085" );
-				cmemWork.Replace( L"\u2028", L"\\u2028" );
-				cmemWork.Replace( L"\u2029", L"\\u2029" );
-				for( int c = 1; c < 0x20; c++ ){
-					int nLen = cmemWork.GetStringLength();
-					const wchar_t* p = cmemWork.GetStringPtr();
-					for( int i = 0; i < nLen; i++ ){
-						if( p[i] == c ){
-							wchar_t from[2];
-							wchar_t to[7];
-							from[0] = wchar_t(c);
-							from[1] = L'\0';
-							auto_sprintf( to, L"\\u%04x", c );
-							cmemWork.Replace( from, to );
-							break;
-						}
-					}
-				}
-				cmemWork.Replace( L"\u007f", L"\\u007f" );
-				out.WriteString( L"'" );
-				out.WriteString( cmemWork.GetStringPtr(), cmemWork.GetStringLength() );
-				out.WriteString( L"'" );
-				break;
-			default:
-				break;
-			}
-			pParam = pParam->m_pNext;
-		}
-		out.WriteF( L");\t// %ls\r\n", szFuncNameJapanese );
+	if (!CSMacroMgr::GetFuncInfoByID(
+		nullptr,
+		static_cast<int>(m_nFuncID),
+		szFuncName,
+		szFuncNameJapanese))
+	{
+		// L"CMacro::GetFuncInfoByID()に、バグがあるのでエラーが出ましたぁぁぁぁぁぁあああ\r\n"
+		out.WriteF(LS(STR_ERR_DLGMACRO01));
 		return;
 	}
-	out.WriteF( LS(STR_ERR_DLGMACRO01) );
+
+	std::wstring buffer;
+
+	for (const auto& param : m_Params) {
+		// 無効なパラメーターを検出したらループ脱出
+		if (EMacroParamTypeNull == param.m_eType) break;
+
+		// 引数をバッファに出力する
+		buffer += param.str();
+		buffer += L", ";
+	}
+
+	// 1つ以上出力していたら最後が ", " になってるので削る
+	if (!buffer.empty()) {
+		buffer.resize(buffer.length() - 2);	// 最後の", "を削除
+	}
+
+	out.WriteF(L"%s(%s);\t// %s\r\n",
+		szFuncName.c_str(),
+		buffer.c_str(),
+		szFuncNameJapanese.c_str()
+	);
 }
 
 /*!
@@ -544,6 +692,39 @@ GrepInfo CMacro::MakeGrepInfo( const WCHAR* pszKey, const WCHAR* pszRep, const W
 		gi.bGrepBackup = ( lFlag & 0x200000 ) != 0;				// バックアップ作成
 	}
 	return gi;
+}
+
+/*!
+	@brief Grep の入力一式から、Grep・Grep置換マクロの第4引数のフラグを作る(MakeGrepInfo() の逆)
+	@param[in]	gi	Grep の入力一式
+	@return 第4引数のフラグ(HandleCommand() の F_GREP の説明を参照)
+	@note 文字コードセットは第5引数にも記録するが、第5引数の無い古い形のために、フラグにも入れておく
+*/
+LPARAM CMacro::MakeGrepFlag( const GrepInfo& gi )
+{
+	LPARAM lFlag = 0x00;
+	lFlag |= gi.bGrepSubFolder							? 0x01 : 0x00;
+	//			この編集中のテキストから検索する(0x02.未実装)
+	lFlag |= gi.sGrepSearchOption.bLoHiCase				? 0x04 : 0x00;
+	lFlag |= gi.sGrepSearchOption.bRegularExp			? 0x08 : 0x00;
+	lFlag |= ( gi.nGrepCharSet == CODE_AUTODETECT )		? 0x10 : 0x00;	//	2002/09/21 Moca 下位互換性のための処理
+	lFlag |= ( gi.nGrepOutputLineType == 1 )			? 0x20 : 0x00;
+	lFlag |= ( gi.nGrepOutputLineType == 2 )			? 0x400000 : 0x00;	// 2014.09.23 否ヒット行
+	lFlag |= ( gi.nGrepOutputStyle == 2 )				? 0x40 : 0x00;
+	lFlag |= ( gi.nGrepOutputStyle == 3 )				? 0x80 : 0x00;
+	if( IsValidCodeType( gi.nGrepCharSet ) || CODE_AUTODETECT == gi.nGrepCharSet ){
+		lFlag |= gi.nGrepCharSet << 8;
+	}
+	lFlag |= gi.sGrepSearchOption.bWordOnly				? 0x10000 : 0x00;
+	lFlag |= gi.bGrepOutputFileOnly						? 0x20000 : 0x00;
+	lFlag |= gi.bGrepOutputBaseFolder					? 0x40000 : 0x00;
+	lFlag |= gi.bGrepSeparateFolder						? 0x80000 : 0x00;
+	lFlag |= gi.bGrepExceptFileRegexp					? 0x800000 : 0x00;
+	if( gi.bGrepReplace ){
+		lFlag |= gi.bGrepPaste							? 0x100000 : 0x00;
+		lFlag |= gi.bGrepBackup							? 0x200000 : 0x00;
+	}
+	return lFlag;
 }
 
 /**	マクロ引数変換
@@ -659,17 +840,10 @@ bool CMacro::HandleCommand(
 		}
 		{
 			// マクロ引数値をEOLタイプ値に変換する	// 2009.08.18 ryoji
-			EEolType nEol;
-			switch( Argument[0] != nullptr ? _wtoi(Argument[0]) : 0 ){
-			case 1:		nEol = EEolType::cr_and_lf; break;
-			case 3:		nEol = EEolType::line_feed; break;
-			case 4:		nEol = EEolType::carriage_return; break;
-			case 5:		nEol = EEolType::next_line; break;
-			case 6:		nEol = EEolType::line_separator; break;
-			case 7:		nEol = EEolType::paragraph_separator; break;
-			default:	nEol = EEolType::none; break;
-			}
-			if( !CEol::IsNone( nEol ) ){
+			const auto index = Argument[0] != nullptr ? _wtoi(Argument[0]) : 0;
+			if (const auto nEol = CEol::FromIndex(index);
+				!CEol::IsNone(nEol))
+			{
 				pcEditView->GetCommander().HandleCommand( Index, true, static_cast<LPARAM>(nEol), 0, 0, 0 );
 			}
 		}
@@ -1068,31 +1242,29 @@ bool CMacro::HandleCommand(
 		//		0x800000	除外ファイルを正規表現で指定する
 		{
 			if( Argument[0] == nullptr ){
+				// L"GREPパターンが指定されていません．"
 				::MYMESSAGEBOX( nullptr, MB_OK | MB_ICONSTOP | MB_TOPMOST, EXEC_ERROR_TITLE,
 					LS(STR_ERR_DLGMACRO11));
 				return false;
 			}
-			int ArgIndex = 0;
-			bool bGrepReplace = LOWORD(Index) == F_GREP_REPLACE;
-			if( bGrepReplace ){
-				if( ArgLengths[0] == 0 ){
-					::MYMESSAGEBOX( nullptr, MB_OK | MB_ICONSTOP | MB_TOPMOST, EXEC_ERROR_TITLE,
-						LS(STR_ERR_DLGMACRO11));
-					return false;
-				}
-				ArgIndex = 1;
-				if( Argument[1] == nullptr ){
+ 			const auto bGrepReplace = LOWORD(Index) == F_GREP_REPLACE;
+			const auto ArgIndex = bGrepReplace ? 1 :0;
+			if (bGrepReplace &&
+				Argument[1] == nullptr)
+			{
+					// L"GREP置換後が指定されていません．"
 					::MYMESSAGEBOX( nullptr, MB_OK | MB_ICONSTOP | MB_TOPMOST, EXEC_ERROR_TITLE,
 						LS(STR_ERR_DLGMACRO17));
 					return false;
-				}
 			}
 			if( Argument[ArgIndex+1] == nullptr ){
+				// L"ファイル種別が指定されていません．"
 				::MYMESSAGEBOX( nullptr, MB_OK | MB_ICONSTOP | MB_TOPMOST, EXEC_ERROR_TITLE,
 					LS(STR_ERR_DLGMACRO12));
 				return false;
 			}
 			if( Argument[ArgIndex+2] == nullptr ){
+				// L"検索先フォルダーが指定されていません．"
 				::MYMESSAGEBOX( nullptr, MB_OK | MB_ICONSTOP | MB_TOPMOST, EXEC_ERROR_TITLE,
 					LS(STR_ERR_DLGMACRO13));
 				return false;
@@ -1127,12 +1299,16 @@ bool CMacro::HandleCommand(
 			sLoadInfo.cFilePath = L"";
 			sLoadInfo.eCharCode = CODE_NONE;
 			sLoadInfo.bViewMode = false;
-			CControlTray::OpenNewEditor(
+			// 開けなかったとき(ウィンドウ数の上限など)は、OpenNewEditor() がメッセージを出している。
+			// 引数の誤りと同じく、マクロを止める
+			if( !CControlTray::OpenNewEditor(
 				G_AppInstance(),
 				pcEditView->GetHwnd(),
 				sLoadInfo,
 				cmdLine.c_str()
-			);
+			) ){
+				return false;
+			}
 			/*======= Grepの実行 =============*/
 			/* Grep結果ウィンドウの表示 */
 		}
@@ -1233,29 +1409,6 @@ bool CMacro::HandleCommand(
 	case F_PREVWINDOW:
 		pcEditView->GetDocument()->HandleCommand( Index );	// 2009.04.11 ryoji F_NEXTWINDOW/F_PREVWINDOWが動作しなかったのを修正
 		break;
-	case F_MESSAGEBOX:	// メッセージボックスの表示
-	case F_ERRORMSG:	// メッセージボックス（エラー）の表示
-	case F_WARNMSG:		// メッセージボックス（警告）の表示
-	case F_INFOMSG:		// メッセージボックス（情報）の表示
-	case F_OKCANCELBOX:	// メッセージボックス（確認：OK／キャンセル）の表示
-	case F_YESNOBOX:	// メッセージボックス（確認：はい／いいえ）の表示
-		{
-			VARIANT vArg[2];			// HandleFunctionに渡す引数
-			VARIANT vResult;			// HandleFunctionから返る値
-			if( Argument[0] == nullptr ){
-				break;
-			}
-			SysString S( Argument[0], wcslen(Argument[0]) );
-			Wrap( &vArg[0] )->Receive( S );
-			int nArgSize = 1;
-			//	2つ目の引数が数値。
-			if( F_MESSAGEBOX == LOWORD(Index) ){
-				vArg[1].vt = VT_I4;
-				vArg[1].intVal = (Argument[1] != nullptr ? _wtoi(Argument[1]) : 0 );
-				nArgSize = 2;
-			}
-			return HandleFunction( pcEditView, Index, vArg, nArgSize, vResult );
-		}
 	case F_MOVECURSORLAYOUT:
 	case F_MOVECURSOR:
 		{
@@ -1318,15 +1471,22 @@ bool CMacro::HandleCommand(
 		{
 			int val0 = Argument[0] != nullptr ? _wtoi(Argument[0]) : 0;
 			switch( val0 ){
-			case -1: break;
-			case 0: val0 = MB_OK; break;
-			case 1: val0 = MB_ICONERROR; break;
-			case 2: val0 = MB_ICONQUESTION; break;
-			case 3: val0 = MB_ICONWARNING; break;
-			case 4: val0 = MB_ICONINFORMATION; break;
-			default: val0 = MB_OK; break;
+			case 1: ErrorBeep(); break;
+			case 2: ConfirmBeep(); break;
+			case 3: WarningBeep(); break;
+			case 4: InfoBeep(); break;
+
+			case -1:	//謎仕様
+				User32::getInstance()->MessageBeep(val0);
+				break;
+
+			case 0:
+				[[fallthrough]];
+
+			default:
+				DefaultBeep();
+				break;
 			}
-			::MessageBeep( val0 );
 		}
 		break;
 	case F_COMMITUNDOBUFFER:
@@ -1625,16 +1785,7 @@ bool CMacro::HandleFunction(CEditView *View, EFunctionCode ID, VARIANT *Argument
 	case F_GETLINECODE:
 		//	2005.08.04 maru マクロ追加
 		{
-			int n;
-			switch( View->m_pcEditDoc->m_cDocEditor.GetNewLineCode().GetType() ){
-			case EEolType::cr_and_lf:			n = 0; break;
-			case EEolType::carriage_return:		n = 1; break;
-			case EEolType::line_feed:			n = 2; break;
-			case EEolType::next_line:			n = 3; break;
-			case EEolType::line_separator:		n = 4; break;
-			case EEolType::paragraph_separator:	n = 5; break;
-			default:							n = 0; break;
-			}
+			const auto n = CEol::ToIndex(GetDocEditor().GetNewLineCode().GetType());
 			Wrap( &Result )->Receive( n );
 		}
 		return true;
@@ -1758,48 +1909,51 @@ bool CMacro::HandleFunction(CEditView *View, EFunctionCode ID, VARIANT *Argument
 	case F_OKCANCELBOX:	// メッセージボックス（確認：OK／キャンセル）の表示
 	case F_YESNOBOX:	// メッセージボックス（確認：はい／いいえ）の表示
 		//	2011.03.18 syat メッセージボックスの表示
+		if (ArgSize < 1) return false;
+		try
 		{
-			if( ArgSize < 1 ) return false;
-			WCHAR *Source;
-			int SourceLength;
+			const auto eFunc = static_cast<EFunctionCode>(LOWORD(ID));
 
-			if(VariantChangeType(&varCopy.Data, &(Arguments[0]), 0, VT_BSTR) != S_OK) return false;	// VT_BSTRとして解釈
-			Wrap(&varCopy.Data.bstrVal)->GetW(&Source, &SourceLength);
-			std::wstring sMessage = Source;	// 表示文字列
-			delete[] Source;
+			_variant_t varMsg{ Arguments[0] };
+			varMsg.ChangeType( VT_BSTR );
+			std::wstring sMessage{ static_cast<_bstr_t>(varMsg) };	// 表示文字列
 
-			UINT uType = 0;		// メッセージボックス種別
-			switch( LOWORD(ID) ) {
-			case F_MESSAGEBOX:
-				if( ArgSize >= 2 ){
-					if(VariantChangeType(&varCopy.Data, &(Arguments[1]), 0, VT_I4) != S_OK) return false;	// VT_I4として解釈
-					uType = varCopy.Data.uintVal;
-				}else{
-					uType = MB_OK;
-				}
-				break;
-			case F_ERRORMSG:
-				uType |= MB_OK | MB_ICONSTOP;
-				break;
-			case F_WARNMSG:
-				uType |= MB_OK | MB_ICONEXCLAMATION;
-				break;
-			case F_INFOMSG:
-				uType |= MB_OK | MB_ICONINFORMATION;
-				break;
-			case F_OKCANCELBOX:
-				uType |= MB_OKCANCEL | MB_ICONQUESTION;
-				break;
-			case F_YESNOBOX:
-				uType |= MB_YESNO | MB_ICONQUESTION;
-				break;
-			default:
-				break;
+			UINT uType = MB_OK;		// メッセージボックス種別
+			const std::map<EFunctionCode, UINT> types = {
+				{ F_ERRORMSG,		MB_OK | MB_ICONSTOP },
+				{ F_WARNMSG,		MB_OK | MB_ICONEXCLAMATION },
+				{ F_INFOMSG,		MB_OK | MB_ICONINFORMATION },
+				{ F_OKCANCELBOX,	MB_OKCANCEL | MB_ICONQUESTION },
+				{ F_YESNOBOX,		MB_YESNO | MB_ICONQUESTION },
+			};
+			if (auto it = types.find(eFunc);
+				it != types.end())
+			{
+				uType = it->second;
 			}
-			int ret = ::MessageBox( View->GetHwnd(), sMessage.c_str(), L"sakura macro", uType );
+			else if (F_MESSAGEBOX == eFunc &&
+				2 <= ArgSize)
+			{
+				_variant_t varType{ Arguments[1] };
+				varType.ChangeType(VT_UI4);
+				uType = varType;
+			}
+
+			auto ret = MessageBoxS(
+				sMessage,
+				uType,
+				View->GetHwnd(),
+				L"sakura macro"
+			);
+
 			Wrap( &Result )->Receive( ret );
 		}
+		catch (const _com_error&)
+		{
+			return false;
+		}
 		return true;
+
 	case F_COMPAREVERSION:
 		//	2011.03.18 syat バージョン番号の比較
 		{
@@ -1960,7 +2114,7 @@ bool CMacro::HandleFunction(CEditView *View, EFunctionCode ID, VARIANT *Argument
 			// 2013.06.12 オプション設定
 			bool bColumnSelect = ((nOpt & 0x01) == 0x01);
 			bool bLineSelect = ((nOpt & 0x02) == 0x02);
-			bool bRet = View->MySetClipboardData( sValue.c_str(), sValue.size(), bColumnSelect, bLineSelect );
+			bool bRet = View->MySetClipboardData( sValue, bColumnSelect, bLineSelect );
 			Wrap( &Result )->Receive( bRet );
 		}
 		return true;

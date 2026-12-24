@@ -30,6 +30,8 @@
 #include "CViewCommander.h"
 #include "CViewCommander_inline.h"
 
+#include "doc/CDocEditor.h"
+
 //@@@ 2002.2.2 YAZAKI マクロはCSMacroMgrに統一
 #include "macro/CSMacroMgr.h"
 #include "CEditApp.h"
@@ -44,6 +46,42 @@ CViewCommander::CViewCommander(CEditView* pEditView) : m_pCommanderView(pEditVie
 }
 
 /*!
+ * @brief 現在の操作ブロックを取得する
+ *
+ * 旧方式なので使用しないこと。
+ */
+COpeBlk* CViewCommander::GetOpeBlk()
+{
+	return GetDocEditor().GetOpeBlk();
+}
+
+/*!
+ * @brief 操作ブロックを設定する
+ *
+ * 旧方式なので使用しないこと。
+ *
+ * @param p 設定する操作ブロック （new COpeBlk を指定する）
+ */
+void CViewCommander::SetOpeBlk(COpeBlk* p)
+{
+	// スマートポインターに入れて削除する
+	auto holder = std::unique_ptr<COpeBlk>(p);
+	holder.reset( nullptr );
+
+	// アンドゥバッファの準備
+	auto undoBuffer = GetDocEditor().AllocUndoBuffer();
+
+	// 余分に1つ参照カウントを増やす
+	GetOpeBlk()->AddRef();
+
+	// アンドゥバッファの後始末
+	undoBuffer = nullptr;
+
+	// 余分に増やした参照カウントを減らす
+	GetOpeBlk()->Release();
+}
+
+/*!
  * @brief コマンダービューのウィンドウハンドルを取得
  *
  * 既存コード互換用。
@@ -54,6 +92,49 @@ CViewCommander::CViewCommander(CEditView* pEditView) : m_pCommanderView(pEditVie
 HWND CViewCommander::GetCommanderViewHwnd(HWND hWnd) const
 {
 	return hWnd ? hWnd : m_pCommanderView->GetHwnd();
+}
+
+/*!
+ * @brief コマンドが現在利用できない状態か調べる
+ *
+ * HandleCommand内から呼び出すためのもの。
+ * 現時点の実装では利用できないときビープを鳴らす仕様。
+ */
+bool CViewCommander::IsCommandUnavailable(
+	EFunctionCode	nCommand
+) const
+{
+	// 印刷プレビュー中は「印刷プレビュー解除」以外を利用できない
+	if (GetEditWnd().m_pPrintPreview) {
+		return F_PRINT_PREVIEW != nCommand;
+	}
+
+	switch (nCommand) {
+	// マウスによる範囲選択中は利用できない
+	case F_ADDTAIL_W:
+	case F_CUT:
+	case F_DELETE_BACK:
+	case F_DELETE:
+	case F_IME_CHAR:
+	case F_INSBOXTEXT:
+	case F_INSTEXT_W:
+	case F_PASTE:
+	case F_PASTEBOX:
+	case F_REDO:
+	case F_UNDO:
+	case F_WCHAR:
+		return
+			GetSelectionInfo().IsMouseSelecting();
+
+	// 操作対象テキストを選択しないと利用できない
+	case F_BASE64DECODE:
+	case F_UUDECODE:
+		return
+			!GetSelectionInfo().IsTextSelected();
+
+	default:
+		return false;
+	}
 }
 
 /*!
@@ -106,12 +187,13 @@ BOOL CViewCommander::HandleCommand(
 		m_pCommanderView->m_cTipWnd.Hide();
 		m_pCommanderView->m_dwTipTimer = ::GetTickCount();	/* 辞書Tip起動タイマー */
 //	}
-	/* 印刷プレビューモードか */
-//@@@ 2002.01.14 YAZAKI 印刷プレビューをCPrintPreviewに独立させたことによる変更
-	if( GetEditWindow()->m_pPrintPreview && F_PRINT_PREVIEW != nCommand ){
+
+	// コマンドが現在利用できない場合、ビープを鳴らして中断する
+	if (IsCommandUnavailable(nCommand)) {
 		ErrorBeep();
-		return -1;
+		return TRUE;
 	}
+
 	/* キーリピート状態 */
 	if( m_bPrevCommand == nCommand ){
 		bRepeat = true;
@@ -194,10 +276,7 @@ BOOL CViewCommander::HandleCommand(
 	//	ここより前ではUndoバッファの準備ができていないので
 	//	文書の操作を行ってはいけない
 	//@@@ 2002.2.2 YAZAKI HandleCommand内でHandleCommandを呼び出せない問題に対処（何か副作用がある？）
-	if( nullptr == GetOpeBlk() ){	/* 操作ブロック */
-		SetOpeBlk(new COpeBlk);
-	}
-	GetOpeBlk()->AddRef();	//参照カウンタ増加
+	auto undoBuffer = GetDocEditor().AllocUndoBuffer();
 
 	//	Jan. 10, 2005 genta コメント
 	//	ここより後ではswitchの後ろでUndoを正しく登録するため，
@@ -292,6 +371,8 @@ BOOL CViewCommander::HandleCommand(
 	case F_CUT_LINE:			Command_CUT_LINE();break;			//行切り取り(折り返し単位)
 	case F_DELETE_LINE:			Command_DELETE_LINE();break;		//行削除(折り返し単位)
 	case F_DUPLICATELINE:		Command_DUPLICATELINE();break;		//行の二重化(折り返し単位)
+	case F_MOVELINE_UP:			Command_MOVELINE( true );break;		//行を上へ移動(改行単位)
+	case F_MOVELINE_DOWN:		Command_MOVELINE( false );break;	//行を下へ移動(改行単位)
 	case F_INDENT_TAB:			Command_INDENT( WCODE::TAB, INDENT_TAB );break;	//TABインデント
 	case F_UNINDENT_TAB:		Command_UNINDENT( WCODE::TAB );break;		//逆TABインデント
 	case F_INDENT_SPACE:		Command_INDENT( WCODE::SPACE, INDENT_SPACE );break;	//SPACEインデント
@@ -400,15 +481,15 @@ BOOL CViewCommander::HandleCommand(
 	case F_GOFILEEND_BOX:	Sub_BoxSelectLock(lparam1); this->Command_GOFILEEND( true );break;			//(矩形選択)ファイルの最後に移動
 
 	/* クリップボード系 */
-	case F_CUT:						Command_CUT();break;					//切り取り(選択範囲をクリップボードにコピーして削除)
-	case F_COPY:					Command_COPY( false, GetDllShareData().m_Common.m_sEdit.m_bAddCRLFWhenCopy );break;			//コピー(選択範囲をクリップボードにコピー)
-	case F_COPY_ADDCRLF:			Command_COPY( false, true );break;		//折り返し位置に改行をつけてコピー(選択範囲をクリップボードにコピー)
-	case F_COPY_CRLF:				Command_COPY( false, GetDllShareData().m_Common.m_sEdit.m_bAddCRLFWhenCopy, EEolType::cr_and_lf );break;	//CRLF改行でコピー(選択範囲をクリップボードにコピー)
+	case F_CUT:						Command_CUT(lparam1); break;															//切り取り(選択範囲をクリップボードにコピーして削除)
+	case F_COPY:					Command_COPY(lparam1); break;															//コピー(選択範囲をクリップボードにコピー)
+	case F_COPY_ADDCRLF:			Command_COPY(LPARAM(ECopyAndPasteMode::EnableAddCRLFWhenCopy)); break;						//折り返し位置に改行をつけてコピー(選択範囲をクリップボードにコピー)
+	case F_COPY_CRLF:				Command_COPY(LPARAM(ECopyAndPasteMode::EnableAddCRLFWhenCopy), EEolType::cr_and_lf); break;	//CRLF改行でコピー(選択範囲をクリップボードにコピー)
 	case F_PASTE:					Command_PASTE( (int)lparam1 );break;				//貼り付け(クリップボードから貼り付け)
-	case F_PASTEBOX:				Command_PASTEBOX( (int)lparam1 );break;				//矩形貼り付け(クリップボードから矩形貼り付け)
+	case F_PASTEBOX:				Command_PASTE(static_cast<int>(ECopyAndPasteMode::EnableColumnModePaste)); break;				//矩形貼り付け(クリップボードから矩形貼り付け)
 	case F_INSBOXTEXT:				Command_INSBOXTEXT((const wchar_t*)lparam1, (int)lparam2 );break;				//矩形テキスト挿入
 	case F_INSTEXT_W:				Command_INSTEXT( bRedraw, (const wchar_t*)lparam1, (CLogicInt)lparam2, lparam3!=FALSE );break;/* テキストを貼り付け */ // 2004.05.14 Moca 長さを示す引数追加
-	case F_ADDTAIL_W:				Command_ADDTAIL( (const wchar_t*)lparam1, (int)lparam2 );break;	/* 最後にテキストを追加 */
+	case F_ADDTAIL_W:				Command_ADDTAIL(LPCWSTR(lparam1), size_t(lparam2)); break;	/* 最後にテキストを追加 */
 	case F_COPYFNAME:				Command_COPYFILENAME();break;			//このファイル名をクリップボードにコピー / /2002/2/3 aroka
 	case F_COPYPATH:				Command_COPYPATH();break;				//このファイルのパス名をクリップボードにコピー
 	case F_COPYDIRPATH:				Command_COPYDIRPATH();break;				//このファイルのフォルダー名をクリップボードにコピー
@@ -514,9 +595,12 @@ BOOL CViewCommander::HandleCommand(
 	case F_CHG_CHARSET:		Command_CHG_CHARSET( (ECodeType)lparam1, lparam2 != 0 );break;	//文字コードセット指定	2010/6/14 Uchi
 	// From Here 2003.06.23 Moca
 	// F_CHGMOD_EOL_xxx はマクロに記録されないが、F_CHGMOD_EOLはマクロに記録されるので、マクロ関数を統合できるという手はず
-	case F_CHGMOD_EOL_CRLF:	HandleCommand( F_CHGMOD_EOL, bRedraw, static_cast<LPARAM>(EEolType::cr_and_lf), 0, 0, 0 );break;	//入力する改行コードをCRLFに設定
-	case F_CHGMOD_EOL_LF:	HandleCommand( F_CHGMOD_EOL, bRedraw, static_cast<LPARAM>(EEolType::line_feed), 0, 0, 0 );break;	//入力する改行コードをLFに設定
-	case F_CHGMOD_EOL_CR:	HandleCommand( F_CHGMOD_EOL, bRedraw, static_cast<LPARAM>(EEolType::carriage_return), 0, 0, 0 );break;	//入力する改行コードをCRに設定
+	case F_CHGMOD_EOL_CRLF:
+	case F_CHGMOD_EOL_LF:
+	case F_CHGMOD_EOL_CR:
+		HandleCommand( F_CHGMOD_EOL, bRedraw, LPARAM(CEol::FromFuctionCode(nCommand)), 0, 0, 0 );
+		break;
+
 	// 2006.09.03 Moca F_CHGMOD_EOLで break 忘れの修正
 	case F_CHGMOD_EOL:		Command_CHGMOD_EOL( (EEolType)lparam1 );break;	//入力する改行コードを設定
 	// To Here 2003.06.23 Moca
@@ -689,8 +773,8 @@ BOOL CViewCommander::HandleCommand(
 		}
 	}
 
-	/* アンドゥバッファの処理 */
-	m_pCommanderView->SetUndoBuffer( true );
+	// アンドゥバッファの後始末
+	undoBuffer = nullptr;
 
 	return bRet;
 }

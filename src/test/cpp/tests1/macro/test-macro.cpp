@@ -17,6 +17,9 @@
 
 #include "window/EditorTestSuite.hpp"
 
+#include "dlg/MockCDlgOpenFile.hpp"
+#include "plugin/CJackManager.h"
+#include "plugin/CPluginManager.h"
 #include "util/module.h"
 #include "util/os/MockUser32.hpp"
 #include "sakura_rc.h"
@@ -30,6 +33,200 @@ std::filesystem::path GetTempFilePathWithExt(std::wstring_view prefix, std::wstr
 #if defined(_MSC_VER) &&  defined(_DEBUG)
 
 namespace macro {
+
+constexpr auto& erLangScript = LR"ERLANG(
+% コメント
+Parent = self().
+	spawn( fun()->Parent !{ok, 42} end ).
+	receive
+	{ ok, Value } -> Value
+end.)ERLANG";
+
+/*!
+ * @brief キーマクロに記録できる機能
+ *
+ * 本来は本体に入れるべきだが、一旦仮置き。
+ */
+constexpr std::array g_RecordableFunctions{
+	F_FILE_REOPEN,
+	F_FILE_REOPEN_SJIS,
+	F_FILE_REOPEN_JIS,
+	F_FILE_REOPEN_EUC,
+	F_FILE_REOPEN_LATIN1,
+	F_FILE_REOPEN_UNICODE,
+	F_FILE_REOPEN_UNICODEBE,
+	F_FILE_REOPEN_UTF8,
+	F_FILE_REOPEN_CESU8,
+	F_FILE_REOPEN_UTF7,
+	F_WCHAR,
+	F_IME_CHAR,
+	F_UNDO,
+	F_REDO,
+	F_DELETE,
+	F_DELETE_BACK,
+	F_WordDeleteToStart,
+	F_WordDeleteToEnd,
+	F_WordCut,
+	F_WordDelete,
+	F_LineCutToStart,
+	F_LineCutToEnd,
+	F_LineDeleteToStart,
+	F_LineDeleteToEnd,
+	F_CUT_LINE,
+	F_DELETE_LINE,
+	F_DUPLICATELINE,
+	F_MOVELINE_UP,
+	F_MOVELINE_DOWN,
+	F_INDENT_TAB,
+	F_UNINDENT_TAB,
+	F_INDENT_SPACE,
+	F_UNINDENT_SPACE,
+	F_LTRIM,
+	F_RTRIM,
+	F_SORT_ASC,
+	F_SORT_DESC,
+	F_MERGE,
+	F_UP,
+	F_DOWN,
+	F_LEFT,
+	F_RIGHT,
+	F_HalfPageUp,
+	F_HalfPageDown,
+	F_1PageUp,
+	F_1PageDown,
+	F_UP2,
+	F_DOWN2,
+	F_GOLINETOP,
+	F_GOLINEEND,
+	F_GOFILETOP,
+	F_GOFILEEND,
+	F_WORDLEFT,
+	F_WORDRIGHT,
+	F_CURLINECENTER,
+	F_CURLINETOP,
+	F_CURLINEBOTTOM,
+	F_JUMPHIST_PREV,
+	F_JUMPHIST_NEXT,
+	F_JUMPHIST_SET,
+	F_MODIFYLINE_NEXT,
+	F_MODIFYLINE_PREV,
+	F_SELECTWORD,
+	F_SELECTALL,
+	F_SELECTLINE,
+	F_BEGIN_SEL,
+	F_UP_SEL,
+	F_DOWN_SEL,
+	F_LEFT_SEL,
+	F_RIGHT_SEL,
+	F_UP2_SEL,
+	F_DOWN2_SEL,
+	F_WORDLEFT_SEL,
+	F_WORDRIGHT_SEL,
+	F_GOLINETOP_SEL,
+	F_GOLINEEND_SEL,
+	F_HalfPageUp_Sel,
+	F_HalfPageDown_Sel,
+	F_1PageUp_Sel,
+	F_1PageDown_Sel,
+	F_GOFILETOP_SEL,
+	F_GOFILEEND_SEL,
+	F_MODIFYLINE_NEXT_SEL,
+	F_MODIFYLINE_PREV_SEL,
+	F_BEGIN_BOX,
+	F_UP_BOX,
+	F_DOWN_BOX,
+	F_LEFT_BOX,
+	F_RIGHT_BOX,
+	F_UP2_BOX,
+	F_DOWN2_BOX,
+	F_WORDLEFT_BOX,
+	F_WORDRIGHT_BOX,
+	F_GOLOGICALLINETOP_BOX,
+	F_GOLINETOP_BOX,
+	F_GOLINEEND_BOX,
+	F_HalfPageUp_BOX,
+	F_HalfPageDown_BOX,
+	F_1PageUp_BOX,
+	F_1PageDown_BOX,
+	F_GOFILETOP_BOX,
+	F_GOFILEEND_BOX,
+	F_CUT,
+	F_COPY,
+	F_COPY_ADDCRLF,
+	F_COPY_CRLF,
+	F_PASTE,
+	F_PASTEBOX,
+	F_INSTEXT_W,
+	F_COPYLINES,
+	F_COPYLINESASPASSAGE,
+	F_COPYLINESWITHLINENUMBER,
+	F_COPY_COLOR_HTML,
+	F_COPY_COLOR_HTML_LINENUMBER,
+	F_COPYPATH,
+	F_COPYDIRPATH,
+	F_COPYTAG,
+	F_COPYFNAME,
+	F_CREATEKEYBINDLIST,
+	F_INS_DATE,
+	F_INS_TIME,
+	F_CTRL_CODE,
+	F_INS_FILE_USED_RECENTLY,
+	F_INS_FOLDER_USED_RECENTLY,
+	F_TOLOWER,
+	F_TOUPPER,
+	F_TOHANKAKU,
+	F_TOHANKATA,
+	F_TOZENEI,
+	F_TOHANEI,
+	F_TOZENKAKUKATA,
+	F_TOZENKAKUHIRA,
+	F_HANKATATOZENKATA,
+	F_HANKATATOZENHIRA,
+	F_TABTOSPACE,
+	F_SPACETOTAB,
+	F_CODECNV_AUTO2SJIS,
+	F_CODECNV_EMAIL,
+	F_CODECNV_EUC2SJIS,
+	F_CODECNV_UNICODE2SJIS,
+	F_CODECNV_UNICODEBE2SJIS,
+	F_CODECNV_UTF82SJIS,
+	F_CODECNV_UTF72SJIS,
+	F_CODECNV_SJIS2JIS,
+	F_CODECNV_SJIS2EUC,
+	F_CODECNV_SJIS2UTF8,
+	F_CODECNV_SJIS2UTF7,
+	F_SEARCH_NEXT,
+	F_SEARCH_PREV,
+	F_REPLACE,
+	F_REPLACE_ALL,
+	F_SEARCH_CLEARMARK,
+	F_JUMP_SRCHSTARTPOS,
+	F_GREP,
+	F_GREP_REPLACE,
+	F_JUMP,
+	F_TAGJUMP,
+	F_TAGJUMPBACK,
+	F_BRACKETPAIR,
+	F_BOOKMARK_SET,
+	F_BOOKMARK_NEXT,
+	F_BOOKMARK_PREV,
+	F_BOOKMARK_RESET,
+	F_BOOKMARK_PATTERN,
+	F_FUNCLIST_NEXT,
+	F_FUNCLIST_PREV,
+	F_CHGMOD_INS,
+	F_CHG_CHARSET,
+	F_CHGMOD_EOL,
+	F_CANCEL_MODE,
+	F_EXECEXTMACRO,
+	F_SETFONTSIZE,
+	F_TEXTWRAPMETHOD,
+	F_SELECT_COUNT_MODE,
+	F_EXECMD,
+	F_REDRAW,
+	F_WIN_OUTPUT,
+	F_TOPMOST,
+};
 
 std::filesystem::path find_dll_in_the_path(const std::filesystem::path& dllname)
 {
@@ -99,6 +296,25 @@ struct MacroMgrTest : public ::testing::Test, public window::EditorTestSuite, pu
 
 		TearDownUiaTestSuite();
 	}
+
+	/*!
+	 * テストが実行される直前に毎回呼ばれる関数
+	 */
+	void SetUp() override
+	{
+		ResetText();
+	}
+
+	/*!
+	 * テストが実行された直後に毎回呼ばれる関数
+	 */
+	void TearDown() override
+	{
+		// 他のテストに影響しないよう、編集内容と選択範囲を初期化する
+		ResetText();
+
+		CDlgOpenFile::resetInstance();
+	}
 };
 
 /*!
@@ -122,9 +338,7 @@ TEST_F(MacroMgrTest, CKeyMacroMgr001)
 	std::wofstream fs(path);
 	fs << L" \t" << std::endl;
 	fs << L"// comment." << std::endl;
-	fs << L"S_ChgmodINS()" << std::endl;
-	fs << L"S_ChgmodINS( 8 )" << std::endl;
-	fs << L"S_ChgmodINS( 'dummy' )" << std::endl;
+	fs << L"\t// indented comment." << std::endl;
 	fs.close();
 
 	EXPECT_THAT(mgr->LoadKeyMacro(unusedArg1, path.c_str()), IsTrue());
@@ -137,35 +351,6 @@ TEST_F(MacroMgrTest, CKeyMacroMgr001)
 
 	// 保存するだけ
 	EXPECT_THAT(((CKeyMacroMgr*)mgr.get())->SaveKeyMacro(unusedArg1, path.c_str()), IsTrue());
-
-	std::filesystem::remove(path, ec);
-
-	// 引数が足りない
-	fs = std::wofstream(path);
-	fs << L"S_Char()" << std::endl;
-	fs.close();
-
-	EXPECT_THAT(mgr->LoadKeyMacro(unusedArg1, path.c_str()), IsTrue());
-
-	EXPECT_THAT(mgr->ExecKeyMacro(&pcEditWnd->GetActiveView(), 0), IsFalse());
-
-	std::filesystem::remove(path, ec);
-
-	// 構文エラー
-	fs = std::wofstream(path);
-	fs << L"S_ChgmodINS( , )" << std::endl;
-	fs.close();
-
-	EXPECT_THAT(mgr->LoadKeyMacro(unusedArg1, path.c_str()), IsFalse());
-
-	std::filesystem::remove(path, ec);
-
-	// 未定義のマクロコマンド
-	fs = std::wofstream(path);
-	fs << L"UnDefinedCommand()" << std::endl;
-	fs.close();
-
-	EXPECT_THAT(mgr->LoadKeyMacro(unusedArg1, path.c_str()), IsFalse());
 
 	std::filesystem::remove(path, ec);
 
@@ -221,10 +406,31 @@ TEST_F(MacroMgrTest, CKeyMacroMgr001)
 	EXPECT_THAT(mgr->LoadKeyMacroStr(unusedArg1, L"S_ReplaceAll()"), IsTrue());
 	EXPECT_THAT(mgr->ExecKeyMacro(&pcEditWnd->GetActiveView(), 0), IsFalse());
 
+	EXPECT_THAT(mgr->LoadKeyMacroStr(unusedArg1, L"S_Replace('置換文字列がなくて失敗')"), IsTrue());
+	EXPECT_THAT(mgr->ExecKeyMacro(&pcEditWnd->GetActiveView(), 0), IsFalse());
+
+	EXPECT_THAT(mgr->LoadKeyMacroStr(unusedArg1, L"S_ReplaceAll('置換文字列がなくて失敗')"), IsTrue());
+	EXPECT_THAT(mgr->ExecKeyMacro(&pcEditWnd->GetActiveView(), 0), IsFalse());
+
 	EXPECT_THAT(mgr->LoadKeyMacroStr(unusedArg1, L"S_GrepReplace()"), IsTrue());
 	EXPECT_THAT(mgr->ExecKeyMacro(&pcEditWnd->GetActiveView(), 0), IsFalse());
 
 	EXPECT_THAT(mgr->LoadKeyMacroStr(unusedArg1, L"S_Grep()"), IsTrue());
+	EXPECT_THAT(mgr->ExecKeyMacro(&pcEditWnd->GetActiveView(), 0), IsFalse());
+
+	EXPECT_THAT(mgr->LoadKeyMacroStr(unusedArg1, L"S_GrepReplace('置換文字列がなくて失敗')"), IsTrue());
+	EXPECT_THAT(mgr->ExecKeyMacro(&pcEditWnd->GetActiveView(), 0), IsFalse());
+
+	EXPECT_THAT(mgr->LoadKeyMacroStr(unusedArg1, L"S_GrepReplace('検索キー', 'ファイル種別が未指定')"), IsTrue());
+	EXPECT_THAT(mgr->ExecKeyMacro(&pcEditWnd->GetActiveView(), 0), IsFalse());
+
+	EXPECT_THAT(mgr->LoadKeyMacroStr(unusedArg1, L"S_Grep('ファイル種別が未指定')"), IsTrue());
+	EXPECT_THAT(mgr->ExecKeyMacro(&pcEditWnd->GetActiveView(), 0), IsFalse());
+
+	EXPECT_THAT(mgr->LoadKeyMacroStr(unusedArg1, L"S_GrepReplace('検索キー', '置換文字列', 'フォルダーが未指定')"), IsTrue());
+	EXPECT_THAT(mgr->ExecKeyMacro(&pcEditWnd->GetActiveView(), 0), IsFalse());
+
+	EXPECT_THAT(mgr->LoadKeyMacroStr(unusedArg1, L"S_Grep('検索キー', 'フォルダーが未指定')"), IsTrue());
 	EXPECT_THAT(mgr->ExecKeyMacro(&pcEditWnd->GetActiveView(), 0), IsFalse());
 
 	EXPECT_THAT(mgr->LoadKeyMacroStr(unusedArg1, L"S_FileOpen()"), IsTrue());
@@ -248,12 +454,795 @@ TEST_F(MacroMgrTest, CKeyMacroMgr001)
 	EXPECT_THAT(mgr->LoadKeyMacroStr(unusedArg1, L"S_SetViewLeft()"), IsTrue());
 	EXPECT_THAT(mgr->ExecKeyMacro(&pcEditWnd->GetActiveView(), 0), IsFalse());
 
+	EXPECT_THAT(mgr->LoadKeyMacroStr(unusedArg1, L"S_SetViewTop(-1)"), IsTrue());
+	EXPECT_THAT(mgr->ExecKeyMacro(&pcEditWnd->GetActiveView(), 0), IsFalse());
+
+	EXPECT_THAT(mgr->LoadKeyMacroStr(unusedArg1, L"S_SetViewLeft(-1)"), IsTrue());
+	EXPECT_THAT(mgr->ExecKeyMacro(&pcEditWnd->GetActiveView(), 0), IsFalse());
+
 	mgr = nullptr;
 
 	CMacroFactory::getInstance()->Unregister(CKeyMacroMgr::Creator);
 
 	std::array<LPARAM, 4> lparams = {};
-	pcSMacroMgr->Append(STAND_KEYMACRO, F_CHGMOD_INS, std::data(lparams), &pcEditWnd->GetActiveView());
+	for (const auto& eFunc : g_RecordableFunctions) {
+		EXPECT_NO_THROW(pcSMacroMgr->Append(STAND_KEYMACRO, eFunc, std::data(lparams), &GetActiveView()))  << L"unexpected: " << ::testing::PrintToString(eFunc);
+	}
+}
+
+/*!
+ * @brief キーマクロマネージャーのテスト
+ */
+TEST_F(MacroMgrTest, CKeyMacroMgr_LoadKeyMacro001)
+{
+	CKeyMacroMgr::declare();
+
+	auto mgr = std::unique_ptr<CMacroManagerBase>(CMacroFactory::getInstance()->Create(L"mac"));
+
+	// 引数が足りない
+	EXPECT_TRUE(mgr->LoadKeyMacroStr(unusedArg1, L"S_Char()"));
+	EXPECT_FALSE(mgr->ExecKeyMacro(&pcEditWnd->GetActiveView(), 0));
+
+	mgr = nullptr;
+
+	CMacroFactory::getInstance()->Unregister(CKeyMacroMgr::Creator);
+}
+
+/*!
+ * @brief キーマクロ読み込みのテスト（構文エラー：括弧がない）
+ */
+TEST_F(MacroMgrTest, CKeyMacroMgr_LoadKeyMacro101)
+{
+	CKeyMacroMgr::declare();
+
+	auto mgr = std::unique_ptr<CMacroManagerBase>(CMacroFactory::getInstance()->Create(L"mac"));
+
+	// 構文エラー（括弧がない）
+	EXPECT_FALSE(mgr->LoadKeyMacroStr(unusedArg1, L"S_Char 53"));
+
+	mgr = nullptr;
+
+	CMacroFactory::getInstance()->Unregister(CKeyMacroMgr::Creator);
+}
+
+/*!
+ * @brief キーマクロ読み込みのテスト（構文エラー：引数がない）
+ */
+TEST_F(MacroMgrTest, CKeyMacroMgr_LoadKeyMacro102)
+{
+	CKeyMacroMgr::declare();
+
+	auto mgr = std::unique_ptr<CMacroManagerBase>(CMacroFactory::getInstance()->Create(L"mac"));
+
+	// 構文エラー
+	EXPECT_FALSE(mgr->LoadKeyMacroStr(unusedArg1, L"S_ChgmodINS( , )"));
+
+	mgr = nullptr;
+
+	CMacroFactory::getInstance()->Unregister(CKeyMacroMgr::Creator);
+}
+
+/*!
+ * @brief キーマクロ読み込みのテスト（型エラー：数値に文字列）
+ */
+TEST_F(MacroMgrTest, CKeyMacroMgr_LoadKeyMacro103)
+{
+	CKeyMacroMgr::declare();
+
+	auto mgr = std::unique_ptr<CMacroManagerBase>(CMacroFactory::getInstance()->Create(L"mac"));
+
+	// 数値引数に文字列が指定された
+	EXPECT_FALSE(mgr->LoadKeyMacroStr(unusedArg1, L"S_Char('A')"));
+
+	mgr = nullptr;
+
+	CMacroFactory::getInstance()->Unregister(CKeyMacroMgr::Creator);
+}
+
+/*!
+ * @brief キーマクロ読み込みのテスト（型エラー：文字列に数値）
+ */
+TEST_F(MacroMgrTest, CKeyMacroMgr_LoadKeyMacro104)
+{
+	CKeyMacroMgr::declare();
+
+	auto mgr = std::unique_ptr<CMacroManagerBase>(CMacroFactory::getInstance()->Create(L"mac"));
+
+	// 文字列引数に数値が指定された
+	EXPECT_FALSE(mgr->LoadKeyMacroStr(unusedArg1, L"S_InsText(4649)"));
+
+	mgr = nullptr;
+
+	CMacroFactory::getInstance()->Unregister(CKeyMacroMgr::Creator);
+}
+
+/*!
+ * @brief キーマクロ読み込みのテスト（文字列が終端されていない）
+ */
+TEST_F(MacroMgrTest, CKeyMacroMgr_LoadKeyMacro105)
+{
+	CKeyMacroMgr::declare();
+
+	auto mgr = std::unique_ptr<CMacroManagerBase>(CMacroFactory::getInstance()->Create(L"mac"));
+
+	// 文字列引数の「閉じ引用符」が欠落
+	EXPECT_FALSE(mgr->LoadKeyMacroStr(unusedArg1, LR"(S_InputBox('test\u000d\\n', 'test\', 0))"));
+
+	mgr = nullptr;
+
+	CMacroFactory::getInstance()->Unregister(CKeyMacroMgr::Creator);
+}
+
+/*!
+ * @brief キーマクロ読み込みのテスト（未定義のマクロコマンド）
+ */
+TEST_F(MacroMgrTest, CKeyMacroMgr_LoadKeyMacro106)
+{
+	CKeyMacroMgr::declare();
+
+	auto mgr = std::unique_ptr<CMacroManagerBase>(CMacroFactory::getInstance()->Create(L"mac"));
+
+	// 未定義のマクロコマンド
+	EXPECT_FALSE(mgr->LoadKeyMacroStr(unusedArg1, L"UnDefinedCommand()"));
+
+	mgr = nullptr;
+
+	CMacroFactory::getInstance()->Unregister(CKeyMacroMgr::Creator);
+}
+
+/*!
+ * マクロコマンド：入力する改行コードを設定
+ */
+TEST_F(MacroMgrTest, Command_CHGMOD_EOL001)
+{
+	// 初期状態はCRLF
+	EXPECT_THAT(GetDocEditor().GetNewLineCode().GetType(), Eq(EEolType::cr_and_lf));
+
+	CWSHMacroManager::declare();
+
+	auto mgr = std::unique_ptr<CMacroManagerBase>(CMacroFactory::getInstance()->Create(L"js"));
+
+	const HINSTANCE unusedArg1 = nullptr;
+
+	auto& view = pcEditWnd->GetActiveView();
+
+	EXPECT_TRUE(mgr->LoadKeyMacroStr(unusedArg1, L"ChgmodEOL(3);"));
+	EXPECT_TRUE(mgr->ExecKeyMacro(&view, 0));
+
+	EXPECT_THAT(GetDocEditor().GetNewLineCode().GetType(), Eq(EEolType::line_feed));
+
+	// 後続に影響しないよう元に戻しておく
+	ExecEditorCommand(F_CHGMOD_EOL_CRLF);
+	EXPECT_THAT(GetDocEditor().GetNewLineCode().GetType(), Eq(EEolType::cr_and_lf));
+}
+
+/*!
+ * マクロコマンド：ファイルダイアログの表示
+ */
+TEST_F(MacroMgrTest, Command_FILEOPENDIALOG001)
+{
+	CWSHMacroManager::declare();
+
+	auto mgr = std::unique_ptr<CMacroManagerBase>(CMacroFactory::getInstance()->Create(L"js"));
+
+	const HINSTANCE unusedArg1 = nullptr;
+
+	auto& view = pcEditWnd->GetActiveView();
+
+	CDlgOpenFile::setInstance<MockCDlgOpenFile>();
+
+	MockCDlgOpenFile::gm_Files.emplace_back(L"test.txt");
+
+	auto& cDlgOpenFile = static_cast<MockCDlgOpenFile&>(*CDlgOpenFile::getInstance());
+	EXPECT_CALL(cDlgOpenFile, DoModal_GetOpenFileName(_, _))
+		.Times(1)
+		.WillOnce(testing::DoDefault());
+
+	EXPECT_TRUE(mgr->LoadKeyMacroStr(unusedArg1, L"FileOpenDialog('test.txt', '.txt')"));
+	EXPECT_TRUE(mgr->ExecKeyMacro(&view, 0));
+
+	mgr = nullptr;
+
+	CMacroFactory::getInstance()->Unregister(CWSHMacroManager::Creator);
+}
+
+/*!
+ * マクロコマンド：ファイルダイアログの表示
+ */
+TEST_F(MacroMgrTest, Command_FILEOPENDIALOG002)
+{
+	CWSHMacroManager::declare();
+
+	auto mgr = std::unique_ptr<CMacroManagerBase>(CMacroFactory::getInstance()->Create(L"js"));
+
+	const HINSTANCE unusedArg1 = nullptr;
+
+	auto& view = pcEditWnd->GetActiveView();
+
+	CDlgOpenFile::setInstance<MockCDlgOpenFile>();
+
+	auto& cDlgOpenFile = static_cast<MockCDlgOpenFile&>(*CDlgOpenFile::getInstance());
+	EXPECT_CALL(cDlgOpenFile, DoModal_GetOpenFileName(_, _))
+		.Times(1)
+		.WillOnce(Return(false));
+
+	EXPECT_TRUE(mgr->LoadKeyMacroStr(unusedArg1, L"FileOpenDialog('test.txt', '.txt')"));
+	EXPECT_TRUE(mgr->ExecKeyMacro(&view, 0));
+
+	mgr = nullptr;
+
+	CMacroFactory::getInstance()->Unregister(CWSHMacroManager::Creator);
+}
+
+/*!
+ * マクロコマンド：ファイルダイアログの表示
+ */
+TEST_F(MacroMgrTest, Command_FILESAVEDIALOG001)
+{
+	CWSHMacroManager::declare();
+
+	auto mgr = std::unique_ptr<CMacroManagerBase>(CMacroFactory::getInstance()->Create(L"js"));
+
+	const HINSTANCE unusedArg1 = nullptr;
+
+	auto& view = pcEditWnd->GetActiveView();
+
+	CDlgOpenFile::setInstance<MockCDlgOpenFile>();
+
+	MockCDlgOpenFile::gm_Files.emplace_back(L"test.txt");
+
+	auto& cDlgOpenFile = static_cast<MockCDlgOpenFile&>(*CDlgOpenFile::getInstance());
+	EXPECT_CALL(cDlgOpenFile, DoModal_GetSaveFileName(_))
+		.Times(1)
+		.WillOnce(testing::DoDefault());
+
+	EXPECT_TRUE(mgr->LoadKeyMacroStr(unusedArg1, L"FileSaveDialog('test.txt', '.txt')"));
+	EXPECT_TRUE(mgr->ExecKeyMacro(&view, 0));
+
+	mgr = nullptr;
+
+	CMacroFactory::getInstance()->Unregister(CWSHMacroManager::Creator);
+}
+
+/*!
+ * マクロコマンド：フォルダー選択ダイアログの表示
+ */
+TEST_F(MacroMgrTest, Command_FOLDERDIALOG101)
+{
+	CWSHMacroManager::declare();
+
+	auto mgr = std::unique_ptr<CMacroManagerBase>(CMacroFactory::getInstance()->Create(L"js"));
+
+	const HINSTANCE unusedArg1 = nullptr;
+
+	auto& view = pcEditWnd->GetActiveView();
+
+	const auto script = std::format(L"FolderDialog('test.txt', '{}');", std::wstring(_MAX_PATH, L'a'));
+
+	EXPECT_TRUE(mgr->LoadKeyMacroStr(unusedArg1, script.c_str()));
+	EXPECT_FALSE(mgr->ExecKeyMacro(&view, 0));
+
+	mgr = nullptr;
+
+	CMacroFactory::getInstance()->Unregister(CWSHMacroManager::Creator);
+}
+
+/*!
+ * マクロコマンド：アウトライン解析(OUTLINE_WZTXT)
+ */
+TEST_F(MacroMgrTest, Command_FUNCLIST001)
+{
+	CWSHMacroManager::declare();
+
+	auto mgr = std::unique_ptr<CMacroManagerBase>(CMacroFactory::getInstance()->Create(L"js"));
+
+	const HINSTANCE unusedArg1 = nullptr;
+
+	auto& typeConfig = GetDocument()->m_cDocType.GetDocumentAttributeWrite();
+	auto& view = pcEditWnd->GetActiveView();
+
+	const auto eDefaultOutline_Old = typeConfig.m_eDefaultOutline;
+
+	typeConfig.m_eDefaultOutline = OUTLINE_WZTXT;
+
+	EXPECT_TRUE(mgr->LoadKeyMacroStr(unusedArg1, L"Outline(0)"));
+	EXPECT_TRUE(mgr->ExecKeyMacro(&view, 0));
+
+	typeConfig.m_eDefaultOutline = eDefaultOutline_Old;
+
+	mgr = nullptr;
+
+	CMacroFactory::getInstance()->Unregister(CWSHMacroManager::Creator);
+}
+
+/*!
+ * マクロコマンド：アウトライン解析(OUTLINE_BOOKMARK)
+ */
+TEST_F(MacroMgrTest, Command_FUNCLIST002)
+{
+	CWSHMacroManager::declare();
+
+	auto mgr = std::unique_ptr<CMacroManagerBase>(CMacroFactory::getInstance()->Create(L"js"));
+
+	const HINSTANCE unusedArg1 = nullptr;
+
+	auto& typeConfig = GetDocument()->m_cDocType.GetDocumentAttributeWrite();
+	auto& view = pcEditWnd->GetActiveView();
+
+	const auto eDefaultOutline_Old = typeConfig.m_eDefaultOutline;
+
+	typeConfig.m_eDefaultOutline = OUTLINE_BOOKMARK;
+
+	EXPECT_TRUE(mgr->LoadKeyMacroStr(unusedArg1, L"Outline(0)"));
+	EXPECT_TRUE(mgr->ExecKeyMacro(&view, 0));
+
+	typeConfig.m_eDefaultOutline = eDefaultOutline_Old;
+
+	mgr = nullptr;
+
+	CMacroFactory::getInstance()->Unregister(CWSHMacroManager::Creator);
+}
+
+/*!
+ * マクロコマンド：アウトライン解析(OUTLINE_ERLANG)
+ */
+TEST_F(MacroMgrTest, Command_FUNCLIST003)
+{
+	CWSHMacroManager::declare();
+
+	auto mgr = std::unique_ptr<CMacroManagerBase>(CMacroFactory::getInstance()->Create(L"js"));
+
+	const HINSTANCE unusedArg1 = nullptr;
+
+	auto& typeConfig = GetDocument()->m_cDocType.GetDocumentAttributeWrite();
+	auto& view = pcEditWnd->GetActiveView();
+
+	const auto eDefaultOutline_Old = typeConfig.m_eDefaultOutline;
+
+	typeConfig.m_eDefaultOutline = OUTLINE_ERLANG;
+
+	ResetText(erLangScript, CLogicPoint( 1, 1 ) );
+
+	EXPECT_TRUE(mgr->LoadKeyMacroStr(unusedArg1, L"Outline(0)"));
+	EXPECT_TRUE(mgr->ExecKeyMacro(&view, 0));
+
+	typeConfig.m_eDefaultOutline = eDefaultOutline_Old;
+
+	mgr = nullptr;
+
+	CMacroFactory::getInstance()->Unregister(CWSHMacroManager::Creator);
+}
+
+/*!
+ * マクロコマンド：アウトライン解析(OUTLINE_XML)
+ */
+TEST_F(MacroMgrTest, Command_FUNCLIST004)
+{
+	CWSHMacroManager::declare();
+
+	auto mgr = std::unique_ptr<CMacroManagerBase>(CMacroFactory::getInstance()->Create(L"js"));
+
+	const HINSTANCE unusedArg1 = nullptr;
+
+	auto& typeConfig = GetDocument()->m_cDocType.GetDocumentAttributeWrite();
+	auto& view = pcEditWnd->GetActiveView();
+
+	const auto eDefaultOutline_Old = typeConfig.m_eDefaultOutline;
+
+	typeConfig.m_eDefaultOutline = OUTLINE_XML;
+
+	EXPECT_TRUE(mgr->LoadKeyMacroStr(unusedArg1, L"Outline(0)"));
+	EXPECT_TRUE(mgr->ExecKeyMacro(&view, 0));
+
+	typeConfig.m_eDefaultOutline = eDefaultOutline_Old;
+
+	mgr = nullptr;
+
+	CMacroFactory::getInstance()->Unregister(CWSHMacroManager::Creator);
+}
+
+/*!
+ * マクロコマンド：アウトライン解析(OUTLINE_FILETREE)
+ */
+TEST_F(MacroMgrTest, Command_FUNCLIST005)
+{
+	CWSHMacroManager::declare();
+
+	auto mgr = std::unique_ptr<CMacroManagerBase>(CMacroFactory::getInstance()->Create(L"js"));
+
+	const HINSTANCE unusedArg1 = nullptr;
+
+	auto& typeConfig = GetDocument()->m_cDocType.GetDocumentAttributeWrite();
+	auto& view = pcEditWnd->GetActiveView();
+
+	const auto eDefaultOutline_Old = typeConfig.m_eDefaultOutline;
+
+	typeConfig.m_eDefaultOutline = OUTLINE_FILETREE;
+
+	EXPECT_TRUE(mgr->LoadKeyMacroStr(unusedArg1, L"Outline(0)"));
+	EXPECT_TRUE(mgr->ExecKeyMacro(&view, 0));
+
+	typeConfig.m_eDefaultOutline = eDefaultOutline_Old;
+
+	mgr = nullptr;
+
+	CMacroFactory::getInstance()->Unregister(CWSHMacroManager::Creator);
+}
+
+/*!
+ * マクロコマンド：アウトライン解析(プラグイン)
+ */
+TEST_F(MacroMgrTest, Command_FUNCLIST006)
+{
+	std::error_code ec;
+
+	// プラグイン設定フォルダー
+	const auto pluginPath = GetIniFileName().remove_filename().append(L"plugins");
+
+	// プラグイン名
+	std::wstring_view pluginName = L"test-plugin";
+
+	std::filesystem::create_directories(pluginPath / pluginName, ec);
+
+	{
+		std::ofstream fos(pluginPath / pluginName / L"plugin.def");
+		fos << "[Plugin]" << std::endl;
+		fos << "Id=TestWshPlugin" << std::endl;
+		fos << "Name=Test WSH Plugin" << std::endl;
+		fos << "Type=wsh" << std::endl;
+		fos << "[Plug]" << std::endl;
+		fos << "Outline=noop.js" << std::endl;
+		fos << "Outline.Label=No-op outline" << std::endl;
+	}
+
+	{
+		std::ofstream fos(pluginPath / pluginName / L"noop.js");
+		fos << std::endl;
+	}
+
+	auto& sPlugin = GetDllShareData().m_Common.m_sPlugin;
+	sPlugin.m_bEnablePlugin = true;
+
+	auto& pluginRec = sPlugin.m_PluginTable[0];
+	pluginRec.m_nCmdNum = 1;
+	pluginRec.m_szId = L"TestWshPlugin";
+	pluginRec.m_szName = L"test-plugin";
+
+	// ジャック初期化
+	CJackManager::getInstance();
+
+	// プラグイン読み込み
+	CPluginManager::getInstance()->LoadAllPlugin();
+
+	CWSHMacroManager::declare();
+
+	auto mgr = std::unique_ptr<CMacroManagerBase>(CMacroFactory::getInstance()->Create(L"js"));
+
+	const HINSTANCE unusedArg1 = nullptr;
+
+	auto& typeConfig = GetDocument()->m_cDocType.GetDocumentAttributeWrite();
+	auto& view = pcEditWnd->GetActiveView();
+
+	const auto eDefaultOutline_Old = typeConfig.m_eDefaultOutline;
+
+	typeConfig.m_eDefaultOutline = CPlug::GetOutlineType(CPlug::GetPluginFunctionCode(0, 0));
+
+	EXPECT_TRUE(mgr->LoadKeyMacroStr(unusedArg1, L"Outline(0)"));
+	EXPECT_TRUE(mgr->ExecKeyMacro(&view, 0));
+
+	typeConfig.m_eDefaultOutline = eDefaultOutline_Old;
+
+	mgr = nullptr;
+
+	CMacroFactory::getInstance()->Unregister(CWSHMacroManager::Creator);
+
+	std::filesystem::remove_all(pluginPath, ec);
+}
+
+/*!
+ * マクロコマンド：カーソル位置にファイルを挿入
+ */
+TEST_F(MacroMgrTest, Command_INSFILE001)
+{
+	auto iniPath = GetIniFileName();
+	const auto path = iniPath.replace_filename(L"dummy.txt");
+
+	{
+		std::ofstream fos(path);
+		fos << "This is dummy file." << std::endl;
+	}
+
+	CWSHMacroManager::declare();
+
+	auto mgr = std::unique_ptr<CMacroManagerBase>(CMacroFactory::getInstance()->Create(L"js"));
+
+	const HINSTANCE unusedArg1 = nullptr;
+
+	auto& view = pcEditWnd->GetActiveView();
+
+	std::wstring script{ L"InsFile('" };
+	for (const auto& c : path.native()) {
+		if (L'\\' == c || L'\'' == c) script += L'\\';
+		script += c;
+	}
+	script += std::format(L"', {})", static_cast<int>(ECodeType::CODE_AUTODETECT));
+
+	EXPECT_TRUE(mgr->LoadKeyMacroStr(unusedArg1, script.c_str()));
+	EXPECT_TRUE(mgr->ExecKeyMacro(&view, 0));
+
+	EXPECT_THAT(GetAllText(), StrEq(L"This is dummy file.\r\n"));
+
+	EXPECT_THAT(GetCaret().GetCaretLogicPos().y, Eq(CLogicInt(1)));	//最終行
+	EXPECT_THAT(GetCaret().GetCaretLogicPos().x, Eq(CLogicInt(0)));	//最終桁
+
+	mgr = nullptr;
+
+	CMacroFactory::getInstance()->Unregister(CWSHMacroManager::Creator);
+
+	std::error_code ec;
+	std::filesystem::remove(path, ec);
+}
+
+/*!
+ * マクロコマンド：スリープ
+ */
+TEST_F(MacroMgrTest, Command_MACROSLEEP001)
+{
+	CWSHMacroManager::declare();
+
+	auto mgr = std::unique_ptr<CMacroManagerBase>(CMacroFactory::getInstance()->Create(L"js"));
+
+	const HINSTANCE unusedArg1 = nullptr;
+
+	auto& view = pcEditWnd->GetActiveView();
+
+	EXPECT_TRUE(mgr->LoadKeyMacroStr(unusedArg1, L"Sleep(10);"));
+	EXPECT_TRUE(mgr->ExecKeyMacro(&view, 0));
+}
+
+/*!
+ * マクロコマンド：メッセージボックスを出す
+ */
+TEST_F(MacroMgrTest, Command_MESSAGEBOX001)
+{
+	CWSHMacroManager::declare();
+
+	auto mgr = std::unique_ptr<CMacroManagerBase>(CMacroFactory::getInstance()->Create(L"js"));
+
+	const HINSTANCE unusedArg1 = nullptr;
+
+	auto& view = pcEditWnd->GetActiveView();
+
+	User32::setInstance<MockUser32>();
+
+	auto pUser32 = (MockUser32*)User32::getInstance();
+	EXPECT_CALL(*pUser32, MessageBoxExW(_, _, _, _, _))
+		.Times(2)
+		.WillRepeatedly(Return(MB_OK));
+
+	EXPECT_TRUE(mgr->LoadKeyMacroStr(unusedArg1, L"MessageBox('test', 0x20); WarnMsg('test');"));
+	EXPECT_TRUE(mgr->ExecKeyMacro(&view, 0));
+
+	User32::resetInstance();
+}
+
+/*!
+ * マクロコマンド：ビープを鳴らす
+ */
+TEST_F(MacroMgrTest, Command_MSGBEEP001)
+{
+	CWSHMacroManager::declare();
+
+	auto mgr = std::unique_ptr<CMacroManagerBase>(CMacroFactory::getInstance()->Create(L"js"));
+
+	const HINSTANCE unusedArg1 = nullptr;
+
+	auto& view = pcEditWnd->GetActiveView();
+
+	struct SParam {
+		int nArg;
+		UINT uType;
+	};
+
+	constexpr std::array params = {
+		SParam{ 0, MB_OK },
+		SParam{ 1, MB_ICONERROR },
+		SParam{ 2, MB_ICONQUESTION },
+		SParam{ 3, MB_ICONWARNING },
+		SParam{ 4, MB_ICONINFORMATION },
+		SParam{ 5, MB_OK },
+		SParam{ -1, static_cast<UINT>(-1) },	// 謎仕様
+	};
+
+	for (const auto& param : params) {
+		User32::setInstance<MockUser32>();
+
+		auto pUser32 = (MockUser32*)User32::getInstance();
+		EXPECT_CALL(*pUser32, MessageBeep(param.uType))
+			.WillOnce(Return(MB_OK));
+
+		auto script = std::format(L"MsgBeep({})", param.nArg);
+		EXPECT_TRUE(mgr->LoadKeyMacroStr(unusedArg1, script.c_str()));
+		EXPECT_TRUE(mgr->ExecKeyMacro(&view, 0));
+
+		User32::resetInstance();
+	}
+}
+
+/*!
+ * マクロコマンド：編集中の内容を別名保存
+ *
+ * オプションを指定しない場合、ファイル全体を出力
+ */
+TEST_F(MacroMgrTest, Command_PUTFILE001)
+{
+	auto iniPath = GetIniFileName();
+	const auto path = iniPath.replace_filename(L"dummy.txt");
+
+	CWSHMacroManager::declare();
+
+	ResetText(L"This is dummy file.\r\n");
+
+	auto mgr = std::unique_ptr<CMacroManagerBase>(CMacroFactory::getInstance()->Create(L"js"));
+
+	const HINSTANCE unusedArg1 = nullptr;
+
+	auto& view = pcEditWnd->GetActiveView();
+
+	std::wstring script{ L"PutFile('" };
+	for (const auto& c : path.native()) {
+		if (L'\\' == c || L'\'' == c) script += L'\\';
+		script += c;
+	}
+	script += std::format(L"', {})", static_cast<int>(ECodeType::CODE_AUTODETECT));
+
+	EXPECT_TRUE(mgr->LoadKeyMacroStr(unusedArg1, script.c_str()));
+	EXPECT_TRUE(mgr->ExecKeyMacro(&view, 0));
+
+	EXPECT_TRUE(fexist(path));
+
+	auto input = std::ifstream{ path, std::ios::binary };
+	const auto actual = std::string{
+		std::istreambuf_iterator<char>{ input },
+		std::istreambuf_iterator<char>{}
+	};
+	EXPECT_THAT(actual, StrEq("This is dummy file.\r\n"));
+}
+
+/*!
+ * マクロコマンド：編集中の内容を別名保存
+ *
+ * オプションを指定した場合、選択範囲のみ出力
+ */
+TEST_F(MacroMgrTest, Command_PUTFILE002)
+{
+	auto iniPath = GetIniFileName();
+	const auto path = iniPath.replace_filename(L"dummy.txt");
+
+	CWSHMacroManager::declare();
+
+	ResetText(L"This is dummy file.\r\n", CLogicPoint(4, 0));
+
+	CLayoutPoint ptSelectFrom;
+	GetLayoutMgr().LogicToLayout(
+		CLogicPoint(0, 0),
+		&ptSelectFrom
+	);
+	GetSelectionInfo().SetSelectArea( CLayoutRange(ptSelectFrom, GetCaret().GetCaretLayoutPos()) );	// 2009.07.25 ryoji
+
+	auto mgr = std::unique_ptr<CMacroManagerBase>(CMacroFactory::getInstance()->Create(L"js"));
+
+	const HINSTANCE unusedArg1 = nullptr;
+
+	auto& view = pcEditWnd->GetActiveView();
+
+	std::wstring script{ L"PutFile('" };
+	for (const auto& c : path.native()) {
+		if (L'\\' == c || L'\'' == c) script += L'\\';
+		script += c;
+	}
+	script += std::format(L"', {}, 1)", static_cast<int>(ECodeType::CODE_UTF8));
+
+	EXPECT_TRUE(mgr->LoadKeyMacroStr(unusedArg1, script.c_str()));
+	EXPECT_TRUE(mgr->ExecKeyMacro(&view, 0));
+
+	EXPECT_TRUE(fexist(path));
+
+	auto input = std::ifstream{ path, std::ios::binary };
+	const auto actual = std::string{
+		std::istreambuf_iterator<char>{ input },
+		std::istreambuf_iterator<char>{}
+	};
+	EXPECT_THAT(actual, StrEq("This"));
+}
+
+/*!
+ * マクロコマンド：アンドゥバッファを操作する
+ */
+TEST_F(MacroMgrTest, Command_UNDOBUFFER001)
+{
+	CWSHMacroManager::declare();
+
+	auto mgr = std::unique_ptr<CMacroManagerBase>(CMacroFactory::getInstance()->Create(L"js"));
+
+	const HINSTANCE unusedArg1 = nullptr;
+
+	auto& view = pcEditWnd->GetActiveView();
+
+	EXPECT_TRUE(mgr->LoadKeyMacroStr(unusedArg1, L"AddRefUndoBuffer(); AppendUndoBufferCursor(); CommitUndoBuffer(); SetUndoBuffer();"));
+	EXPECT_TRUE(mgr->ExecKeyMacro(&view, 0));
+}
+
+/*!
+ * マクロコマンド：文字入力
+ *
+ * スマートインデント(プラグイン)を発動する
+ */
+TEST_F(MacroMgrTest, Command_WCHAR009)
+{
+	std::error_code ec;
+
+	// プラグイン設定フォルダー
+	const auto pluginPath = GetIniFileName().remove_filename().append(L"plugins");
+
+	// プラグイン名
+	std::wstring_view pluginName = L"test-plugin";
+
+	std::filesystem::create_directories(pluginPath / pluginName, ec);
+
+	{
+		std::ofstream fos(pluginPath / pluginName / L"plugin.def");
+		fos << "[Plugin]" << std::endl;
+		fos << "Id=TestWshPlugin" << std::endl;
+		fos << "Name=Test WSH Plugin" << std::endl;
+		fos << "Type=wsh" << std::endl;
+		fos << "[Plug]" << std::endl;
+		fos << "SmartIndent=noop.js" << std::endl;
+		fos << "SmartIndent.Label=No-op smart indent" << std::endl;
+	}
+
+	{
+		std::ofstream fos(pluginPath / pluginName / L"noop.js");
+		fos << std::endl;
+	}
+
+	auto& sPlugin = GetDllShareData().m_Common.m_sPlugin;
+	sPlugin.m_bEnablePlugin = true;
+
+	auto& pluginRec = sPlugin.m_PluginTable[0];
+	pluginRec.m_nCmdNum = 1;
+	pluginRec.m_szId = L"TestWshPlugin";
+	pluginRec.m_szName = L"test-plugin";
+
+	// ジャック初期化
+	CJackManager::getInstance();
+
+	// プラグイン読み込み
+	CPluginManager::getInstance()->LoadAllPlugin();
+
+	CWSHMacroManager::declare();
+
+	auto mgr = std::unique_ptr<CMacroManagerBase>(CMacroFactory::getInstance()->Create(L"js"));
+
+	const HINSTANCE unusedArg1 = nullptr;
+
+	auto& typeConfig = GetDocument()->m_cDocType.GetDocumentAttributeWrite();
+	auto& view = pcEditWnd->GetActiveView();
+
+	const auto eSmartIndent_Old = typeConfig.m_eSmartIndent;
+
+	typeConfig.m_eSmartIndent = CPlug::GetSmartIndentType(CPlug::GetPluginFunctionCode(0, 0));
+
+	EXPECT_TRUE(mgr->LoadKeyMacroStr(unusedArg1, L"Char(75)"));
+	EXPECT_TRUE(mgr->ExecKeyMacro(&view, 0));
+
+	typeConfig.m_eSmartIndent = eSmartIndent_Old;
+
+	mgr = nullptr;
+
+	CMacroFactory::getInstance()->Unregister(CWSHMacroManager::Creator);
+
+	std::filesystem::remove_all(pluginPath, ec);
 }
 
 /*!
@@ -476,6 +1465,66 @@ TEST_F(MacroMgrTest, CWSHMacroManagerUtf8NoBom001)
 }
 
 /*!
+ * @brief マクロ引数テストのためのパラメータ型
+ *
+ * @param inner マクロ引数の内部表現
+ * @param outer マクロ引数の外部表現（実際には '' で囲まれるが、省略して登録する）
+ */
+using  CMacroParamTestParam = std::tuple<std::wstring, std::wstring>;
+
+//! マクロ引数テストのためのフィクスチャクラス
+class CMacroParamTest : public ::testing::TestWithParam<CMacroParamTestParam> {};
+
+/*!
+ * @brief マクロ引数テスト：文字列パラメータの書き出し
+ *
+ * エスケープが必要な文字はエスケープし、シングルクォートで囲む
+ */
+TEST_P(CMacroParamTest, write001)
+{
+	const auto& inner = std::get<0>(GetParam());
+	const auto& outer = std::get<1>(GetParam());
+
+	const auto data = std::format(L"'{}'", outer);
+
+	CMacroParam p{ inner };
+	ASSERT_THAT(p.str(), StrEq(data));
+}
+
+/*!
+ * @brief マクロ引数テスト：文字列パラメータの読み取り
+ *
+ * シングルクォートの囲みを外し、エスケープされた文字の復元を行う
+ */
+TEST_P(CMacroParamTest, read001)
+{
+	const auto& inner = std::get<0>(GetParam());
+	const auto& outer = std::get<1>(GetParam());
+
+	const auto data = std::format(L"'{}'", outer);
+
+	size_t consumed = 0;
+	ASSERT_THAT(CMacroParam::ParseStringParam(data, consumed), StrEq(inner));
+}
+
+/*!
+ * @brief パラメータテストをインスタンス化する
+ */
+INSTANTIATE_TEST_SUITE_P(CMacroParamCases
+	, CMacroParamTest
+	, ::testing::Values(
+		CMacroParamTestParam{ L"foo bar",	LR"(foo bar)" },
+		CMacroParamTestParam{ L"\\d+",		LR"(\\d+)" },
+		CMacroParamTestParam{ L"C:\\src",	LR"(C:\\src)" },
+		CMacroParamTestParam{ L"C:\\",		LR"(C:\\)" },
+		CMacroParamTestParam{ L"it's",		LR"(it\'s)" },
+		CMacroParamTestParam{ L"\n",		LR"(\n)" },
+		CMacroParamTestParam{ L"\u2028",	LR"(\u2028)" },
+		CMacroParamTestParam{ L"\x1b",		LR"(\u001b)" }
+	)
+);
+
+/*!
  * マクロの処理結果とメッセージ表示を検証する共通フィクスチャ。
  * 各テストで変更する設定と実行中のマクロ番号を退避・復元する。
  */
@@ -533,6 +1582,34 @@ struct MacroResultTest : public MacroMgrTest {
 		entry.m_bReloadWhenExecute = true;
 	}
 };
+
+/*!
+ * Grep・GrepReplace は、新しいウィンドウを開けなかったら(ウィンドウ数の上限)、マクロを止める(#2889)
+ */
+TEST_F(MacroResultTest, GrepStopsWhenNewWindowFails)
+{
+	auto& nodes = GetDllShareData().m_sNodes;
+	const auto savedCount = nodes.m_nEditArrNum;
+
+	// 上限のメッセージが Grep・GrepReplace で 1 回ずつ出る
+	EXPECT_CALL(*user32, MessageBoxExW(_, _, _, _, _)).Times(2).WillRepeatedly(Return(IDOK));
+
+	auto mgr = std::unique_ptr<CMacroManagerBase>(CMacroFactory::getInstance()->Create(L"mac"));
+	ASSERT_THAT(mgr, NotNull());
+
+	const std::wstring grepMacro = L"S_Grep('a', '*.txt', 'C:', 0)";
+	const std::wstring replaceMacro = L"S_GrepReplace('a', 'b', '*.txt', 'C:', 0)";
+
+	nodes.m_nEditArrNum = MAX_EDITWINDOWS;
+	EXPECT_THAT(mgr->LoadKeyMacroStr(nullptr, grepMacro.c_str()), IsTrue());
+	const bool grepResult = mgr->ExecKeyMacro(&pcEditWnd->GetActiveView(), 0);
+	EXPECT_THAT(mgr->LoadKeyMacroStr(nullptr, replaceMacro.c_str()), IsTrue());
+	const bool replaceResult = mgr->ExecKeyMacro(&pcEditWnd->GetActiveView(), 0);
+	nodes.m_nEditArrNum = savedCount;
+
+	EXPECT_THAT(grepResult, IsFalse());
+	EXPECT_THAT(replaceResult, IsFalse());
+}
 
 /*!
  * 未読み込み・範囲外・未登録のマクロは通常の失敗として返る。
@@ -896,47 +1973,155 @@ TEST(CMacro, MakeGrepInfoExceptFileRegexp)
 	EXPECT_THAT(off.bGrepExceptFileRegexp, IsFalse());
 }
 
-//! Grep の記録: 除外ファイルの正規表現の設定が、第 4 引数のフラグ 0x800000 になる
+//! GrepInfo から作ったフラグを MakeGrepInfo() に渡すと、元の項目に戻る
+TEST(CMacro, MakeGrepFlagRoundTrip)
+{
+	GrepInfo gi;
+	gi.bGrepSubFolder = true;
+	gi.sGrepSearchOption.bLoHiCase = true;
+	gi.sGrepSearchOption.bRegularExp = true;
+	gi.sGrepSearchOption.bWordOnly = true;
+	gi.nGrepCharSet = CODE_UTF8;
+	gi.nGrepOutputLineType = 2;
+	gi.nGrepOutputStyle = 3;
+	gi.bGrepOutputFileOnly = true;
+	gi.bGrepOutputBaseFolder = true;
+	gi.bGrepSeparateFolder = true;
+	gi.bGrepExceptFileRegexp = true;
+	gi.bGrepReplace = true;
+	gi.bGrepPaste = true;
+	gi.bGrepBackup = true;
+
+	const GrepInfo back = CMacro::MakeGrepInfo(L"key", L"rep", L"*", L"C:", CMacro::MakeGrepFlag(gi), gi.nGrepCharSet);
+	EXPECT_THAT(back.bGrepSubFolder, IsTrue());
+	EXPECT_THAT(back.sGrepSearchOption.bLoHiCase, IsTrue());
+	EXPECT_THAT(back.sGrepSearchOption.bRegularExp, IsTrue());
+	EXPECT_THAT(back.sGrepSearchOption.bWordOnly, IsTrue());
+	EXPECT_THAT(back.nGrepOutputLineType, Eq(2));
+	EXPECT_THAT(back.nGrepOutputStyle, Eq(3));
+	EXPECT_THAT(back.bGrepOutputFileOnly, IsTrue());
+	EXPECT_THAT(back.bGrepOutputBaseFolder, IsTrue());
+	EXPECT_THAT(back.bGrepSeparateFolder, IsTrue());
+	EXPECT_THAT(back.bGrepExceptFileRegexp, IsTrue());
+	EXPECT_THAT(back.bGrepPaste, IsTrue());
+	EXPECT_THAT(back.bGrepBackup, IsTrue());
+}
+
+//! フラグの値: 既定値は 0、自動判別は 0x10 と文字コード 99 * 0x100、置換でなければ貼り付け・バックアップを入れない
+TEST(CMacro, MakeGrepFlagValues)
+{
+	const GrepInfo defaults;
+	EXPECT_THAT(CMacro::MakeGrepFlag(defaults), Eq(0x00));
+
+	GrepInfo autodetect;
+	autodetect.nGrepCharSet = CODE_AUTODETECT;
+	EXPECT_THAT(CMacro::MakeGrepFlag(autodetect), Eq(0x10 | (CODE_AUTODETECT << 8)));
+
+	GrepInfo search;
+	search.bGrepPaste = true;
+	search.bGrepBackup = true;
+	EXPECT_THAT(CMacro::MakeGrepFlag(search), Eq(0x00));
+}
+
+namespace {
+
+/*!
+ * Grep を 1 件記録したキーマクロを保存し、Grep の行(関数名から ; まで)を返す
+ */
+std::string RecordGrepLine(CEditView& view)
+{
+	CKeyMacroMgr mgr;
+	const LPARAM lParams[4] = {};
+	mgr.Append(F_GREP, lParams, &view);
+	const auto path = GetTempFilePathWithExt(L"tes", L"mac");
+	EXPECT_THAT(mgr.SaveKeyMacro(nullptr, path.c_str()), IsTrue());
+	std::ifstream fs(path, std::ios::binary);
+	const std::string text((std::istreambuf_iterator<char>(fs)), std::istreambuf_iterator<char>());
+	fs.close();
+	std::error_code ec;
+	std::filesystem::remove(path, ec);
+	std::smatch m;
+	const std::regex re(R"(Grep\(.*\);)");
+	if (!std::regex_search(text, m, re)) {
+		ADD_FAILURE() << "Grep not found: " << text;
+		return {};
+	}
+	return m[0].str();
+}
+
+} // namespace
+
+//! Grep の記録: ダイアログの「除外ファイルを正規表現で指定する」が、第 4 引数のフラグ 0x800000 になる
 TEST_F(MacroMgrTest, RecordGrepExceptFileRegexp)
 {
-	auto& shareData = GetDllShareData();
-	// 記録は履歴の先頭を使うので、空なら入れる
-	if (shareData.m_sSearchKeywords.m_aGrepFiles.size() == 0) {
-		shareData.m_sSearchKeywords.m_aGrepFiles.push_back(L"*.txt");
-	}
-	if (shareData.m_sSearchKeywords.m_aGrepFolders.size() == 0) {
-		shareData.m_sSearchKeywords.m_aGrepFolders.push_back(LR"(C:\work)");
-	}
-	auto& search = shareData.m_Common.m_sSearch;
-	const auto saved = search.m_bGrepExceptFileRegexp;
+	auto& dlg = pcEditWnd->m_cDlgGrep;
 
-	// 記録したキーマクロを保存し、Grep の第 4 引数(フラグ)を取り出す
-	const auto recordFlag = [this, &search](bool exceptFileRegexp) {
-		search.m_bGrepExceptFileRegexp = exceptFileRegexp;
-		CKeyMacroMgr mgr;
-		const LPARAM lParams[4] = {};
-		mgr.Append(F_GREP, lParams, &pcEditWnd->GetActiveView());
-		const auto path = GetTempFilePathWithExt(L"tes", L"mac");
-		EXPECT_THAT(mgr.SaveKeyMacro(nullptr, path.c_str()), IsTrue());
-		std::ifstream fs(path, std::ios::binary);
-		const std::string text((std::istreambuf_iterator<char>(fs)), std::istreambuf_iterator<char>());
-		fs.close();
-		std::error_code ec;
-		std::filesystem::remove(path, ec);
+	// 記録したキーマクロの Grep の第 4 引数(フラグ)を取り出す
+	const auto recordFlag = [this, &dlg](bool exceptFileRegexp) {
+		dlg.m_bGrepExceptFileRegexp = exceptFileRegexp;
+		const std::string line = RecordGrepLine(pcEditWnd->GetActiveView());
 		std::smatch m;
-		const std::regex re(R"(Grep\(.*, (\d+), (-?\d+)\);)");
-		if (!std::regex_search(text, m, re)) {
-			ADD_FAILURE() << "Grep not found: " << text;
+		const std::regex re(R"(, (\d+), -?\d+\);$)");
+		if (!std::regex_search(line, m, re)) {
+			ADD_FAILURE() << "flag not found: " << line;
 			return LPARAM(0);
 		}
 		return LPARAM(std::stoll(m[1].str()));
 	};
 	const LPARAM flagOn = recordFlag(true);
 	const LPARAM flagOff = recordFlag(false);
-	search.m_bGrepExceptFileRegexp = saved;	// 後続のテストのために戻す
 
 	EXPECT_THAT(flagOn & 0x800000, Ne(0));
 	EXPECT_THAT(flagOff & 0x800000, Eq(0));
+}
+
+//! Grep の記録: 共有設定ではなく、実行する Grep と同じダイアログの条件から作り、除外を対象ファイルに詰めて記録する
+TEST_F(MacroMgrTest, RecordGrepFromDialog)
+{
+	// 共有設定はダイアログと違う値にして、記録に使われないことを確かめる
+	auto& search = GetDllShareData().m_Common.m_sSearch;
+	const auto savedSubFolder = search.m_bGrepSubFolder;
+	const auto savedCharSet = search.m_nGrepCharSet;
+	search.m_bGrepSubFolder = FALSE;
+	search.m_nGrepCharSet = CODE_SJIS;
+
+	auto& dlg = pcEditWnd->m_cDlgGrep;
+	dlg.m_strText = L"key";
+	dlg.m_szFile = L"*.txt";
+	dlg.m_szFolder = LR"(C:\work)";
+	dlg.m_szExcludeFile = L"*.exe";
+	dlg.m_szExcludeFolder = L".git";
+	dlg.m_bSubFolder = TRUE;
+	dlg.m_sSearchOption = {};
+	dlg.m_nGrepCharSet = CODE_AUTODETECT;
+	dlg.m_nGrepOutputLineType = 1;
+	dlg.m_nGrepOutputStyle = 1;
+	dlg.m_bGrepOutputFileOnly = false;
+	dlg.m_bGrepOutputBaseFolder = false;
+	dlg.m_bGrepSeparateFolder = false;
+	dlg.m_bGrepExceptFileRegexp = false;
+
+	const std::string line = RecordGrepLine(pcEditWnd->GetActiveView());
+
+	search.m_bGrepSubFolder = savedSubFolder;	// 後続のテストのために戻す
+	search.m_nGrepCharSet = savedCharSet;
+
+	// 25393(0x6331) = サブフォルダー 0x01 | 自動判別 0x10 | 結果の出力 0x20 | 文字コード 99 * 0x100
+	EXPECT_THAT(line, StrEq(R"(Grep('key', '*.txt;#.git;!*.exe', 'C:\\work', 25393, 99);)"));
+}
+
+/*!
+ * @brief キーマクロに記録可能な機能をチェックする
+ */
+TEST(CMacro, RecordableFunctions)
+{
+	const auto isRecordableFunc = [](int nFuncID) {
+		return CSMacroMgr::CanFuncIsKeyMacro(nFuncID);
+	};
+
+	for (const auto eFunc : g_RecordableFunctions) {
+		EXPECT_TRUE(isRecordableFunc(eFunc)) << L"unexpected unrecordable: " << eFunc;
+	}
 }
 
 } // namespace macro

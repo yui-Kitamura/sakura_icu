@@ -12,7 +12,7 @@
 	Copyright (C) 2008, ryoji, nasukoji
 	Copyright (C) 2009, ryoji
 	Copyright (C) 2010, ryoji
-	Copyright (C) 2018-2022, Sakura Editor Organization
+	Copyright (C) 2018-2026, Sakura Editor Organization
 
 	This source code is designed for sakura editor.
 	Please contact the copyright holders to use this code for other purpose.
@@ -29,13 +29,37 @@
 #include "debug/CRunningTimer.h"
 #include "apiwrap/CommonControl.h"
 
+#include <algorithm>
+#include <ranges>
+#include <string_view>
+
+/*!
+ * @brief 挿入するテキストが複数行かどうかを判定する
+ *
+ * @param text 挿入するテキスト
+ * @return 複数行なら true、そうでなければ false
+ */
+bool isMultiLineText(std::wstring_view text)
+{
+	if (text.empty()) return false;
+
+	// 改行文字の後に、改行文字でない文字が1つでもあれば「複数行」とみなす
+	const bool ext = GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol;
+	const auto found = std::ranges::adjacent_find(
+		text,
+		[ext] (wchar_t prev, wchar_t next) {
+		return WCODE::IsLineDelimiter(prev, ext)
+			&& !WCODE::IsLineDelimiter(next, ext);
+	});
+
+	return found != text.end();
+}
+
 /* wchar_t1個分の文字を入力 */
 void CViewCommander::Command_WCHAR( wchar_t wcChar, bool bConvertEOL )
 {
-	if( m_pCommanderView->GetSelectionInfo().IsMouseSelecting() ){	/* マウスによる範囲選択中 */
-		ErrorBeep();
-		return;
-	}
+	// この例外が出る場合、使い方が誤っているので、呼出元を修正すること。
+	if (GetSelectionInfo().IsMouseSelecting()) throw std::system_error(std::make_error_code(std::errc::not_supported), "Mouse Selecting.");
 
 	CLogicInt		nPos;
 	CLogicInt		nCharChars;
@@ -177,9 +201,11 @@ end_of_for:;
 			if( plugs.size() > 0 ){
 				assert_warning( 1 == plugs.size() );
 				//インターフェースオブジェクト準備
+				auto disp = CIfObj::make_instance<CSmartIndentIfObj>(wcChar);
+				using CSmartIndentIfObjPtr = CSmartIndentIfObj*;
+				auto objIndent = CSmartIndentIfObjPtr(static_cast<LPDISPATCH>(disp));
+
 				CWSHIfObj::List params;
-				CSmartIndentIfObj* objIndent = new CSmartIndentIfObj( wcChar );	//スマートインデントオブジェクト
-				objIndent->AddRef();
 				params.push_back( objIndent );
 
 				//キー入力をアンドゥバッファに反映
@@ -193,7 +219,6 @@ end_of_for:;
 
 				//プラグイン呼び出し
 				( *plugs.begin() )->Invoke( m_pCommanderView, params );
-				objIndent->Release();
 			}
 		}
 		break;
@@ -222,10 +247,8 @@ end_of_for:;
 */
 void CViewCommander::Command_IME_CHAR( WORD wChar )
 {
-	if( m_pCommanderView->GetSelectionInfo().IsMouseSelecting() ){	/* マウスによる範囲選択中 */
-		ErrorBeep();
-		return;
-	}
+	// この例外が出る場合、使い方が誤っているので、呼出元を修正すること。
+	if (GetSelectionInfo().IsMouseSelecting()) throw std::system_error(std::make_error_code(std::errc::not_supported), "Mouse Selecting.");
 
 	//	Oct. 6 ,2002 genta 上下逆転
 	if( 0 == (wChar & 0xff00) ){
@@ -275,10 +298,8 @@ void CViewCommander::Command_IME_CHAR( WORD wChar )
 /* Undo 元に戻す */
 void CViewCommander::Command_UNDO( void )
 {
-	if( m_pCommanderView->GetSelectionInfo().IsMouseSelecting() ){	/* マウスによる範囲選択中 */
-		ErrorBeep();
-		return;
-	}
+	// この例外が出る場合、使い方が誤っているので、呼出元を修正すること。
+	if (GetSelectionInfo().IsMouseSelecting()) throw std::system_error(std::make_error_code(std::errc::not_supported), "Mouse Selecting.");
 
 	{
 		COpeBlk* opeBlk = m_pCommanderView->m_cCommander.GetOpeBlk();
@@ -535,10 +556,8 @@ void CViewCommander::Command_UNDO( void )
 /* Redo やり直し */
 void CViewCommander::Command_REDO( void )
 {
-	if( m_pCommanderView->GetSelectionInfo().IsMouseSelecting() ){	/* マウスによる範囲選択中 */
-		ErrorBeep();
-		return;
-	}
+	// この例外が出る場合、使い方が誤っているので、呼出元を修正すること。
+	if (GetSelectionInfo().IsMouseSelecting()) throw std::system_error(std::make_error_code(std::errc::not_supported), "Mouse Selecting.");
 
 	{
 		COpeBlk* opeBlk = m_pCommanderView->m_cCommander.GetOpeBlk();
@@ -784,10 +803,8 @@ void CViewCommander::Command_REDO( void )
 //カーソル位置または選択エリアを削除
 void CViewCommander::Command_DELETE( void )
 {
-	if( m_pCommanderView->GetSelectionInfo().IsMouseSelecting() ){		/* マウスによる範囲選択中 */
-		ErrorBeep();
-		return;
-	}
+	// この例外が出る場合、使い方が誤っているので、呼出元を修正すること。
+	if (GetSelectionInfo().IsMouseSelecting()) throw std::system_error(std::make_error_code(std::errc::not_supported), "Mouse Selecting.");
 
 	if( !m_pCommanderView->GetSelectionInfo().IsTextSelected() ){	/* テキストが選択されているか */
 		// 2008.08.03 nasukoji	選択範囲なしでDELETEを実行した場合、カーソル位置まで半角スペースを挿入した後改行を削除して次行と連結する
@@ -832,10 +849,8 @@ void CViewCommander::Command_DELETE( void )
 //カーソル前を削除
 void CViewCommander::Command_DELETE_BACK( void )
 {
-	if( m_pCommanderView->GetSelectionInfo().IsMouseSelecting() ){	/* マウスによる範囲選択中 */
-		ErrorBeep();
-		return;
-	}
+	// この例外が出る場合、使い方が誤っているので、呼出元を修正すること。
+	if (GetSelectionInfo().IsMouseSelecting()) throw std::system_error(std::make_error_code(std::errc::not_supported), "Mouse Selecting.");
 
 	//	May 29, 2004 genta 実際に削除された文字がないときはフラグをたてないように
 	//GetDocument()->m_cDocEditor.SetModified(true,true);	//	Jan. 22, 2002 genta
@@ -944,4 +959,63 @@ void CViewCommander::DelCharForOverwrite( const wchar_t* pszInput, int nLen )
 			GetCaret().MoveCursor(posBefore, false);
 		}
 	}
+}
+
+/*!
+ * @brief 現在位置にテキストを挿入する
+ *
+ * 現在のキャレット位置に指定したテキストを挿入します。
+ * Windows標準 EM_REPLACESEL に相当します。
+ *
+ * この実装は明確に「仮実装」であり、そのうち消す可能性があります。
+ * ※実体は CDocEditor::ReplaceSel として実装すると思われます。
+ * ※アプリ内I/Fとして、このメソッドを残す可能性もあります。
+ *
+ * @param[in] text 挿入するテキスト
+ * @param[in, opt] bRedraw 挿入後に強制更新するかどうか
+ *
+ * @retval true  ドキュメントが変更された
+ * @retval false ドキュメントが変更されなかった
+ *
+ * @date 2002/09/02 すなふき アンダーラインの表示が残ってしまう問題を修正
+ */
+bool CViewCommander::_InsText(
+	std::wstring_view text,
+	bool bRedraw
+)
+{
+	// この例外が出る場合、使い方が誤っているので、呼出元を修正すること。
+	if (GetSelectionInfo().IsMouseSelecting()) throw std::system_error(std::make_error_code(std::errc::not_supported), "Mouse Selecting.");
+
+	// この例外が出る場合、使い方が誤っているので、呼出元を修正すること。
+	if (GetSelectionInfo().IsBoxSelecting() && isMultiLineText(text)) throw std::system_error(std::make_error_code(std::errc::not_supported), "Multi-line.");
+
+	// 挿入するテキストが「空」で「選択なし」なら何もしない
+	if (text.empty() &&
+		!GetSelectionInfo().IsTextSelected()) return false;
+
+	// 「ドキュメント変更済み」をマークする（キャプションに「(更新)」が付く）
+	const auto bUpdateCaption = true;
+	GetDocEditor().SetModified(true, bUpdateCaption);
+
+	// 挿入前のキャレット位置を保存する変数
+	const auto caretPosBeforeInsert = GetCaret().GetCaretLayoutPos();
+
+	// 挿入された部分の次の位置を受け取る変数
+	CLayoutPoint caretPosAfterInsert;
+
+	// テキストを挿入する
+	m_pCommanderView->InsertData_CEditView(
+		caretPosBeforeInsert,
+		text.data(),
+		static_cast<int>(text.length()),
+		&caretPosAfterInsert,
+		false	// 更新はキャレット移動に任せる
+	);
+
+	// キャレット位置を挿入データの直後へ移動する
+	GetCaret().MoveCursor(caretPosAfterInsert, bRedraw);
+	GetCaret().m_nCaretPosX_Prev = caretPosAfterInsert.x;
+
+	return true;
 }

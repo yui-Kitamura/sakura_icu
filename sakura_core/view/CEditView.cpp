@@ -1516,7 +1516,6 @@ void CEditView::AddKeyHelpMenu(HMENU hMenu, EKeyHelpRMenuType eRmenuType)
 */
 int	CEditView::CreatePopUpMenuSub( HMENU hMenu, int nMenuIdx, int* pParentMenus, EKeyHelpRMenuType eRmenuType )
 {
-	int			nId;
 	int			i;
 	WCHAR		szLabel[300];
 	int			nParentMenu[MAX_CUSTOM_MENU + 1];
@@ -1629,26 +1628,31 @@ int	CEditView::CreatePopUpMenuSub( HMENU hMenu, int nMenuIdx, int* pParentMenus,
 		}
 	}
 
-	POINT		po;
-	po.x = 0;
-	po.y = 0;
-	::GetCursorPos( &po );
-	po.y -= 4;
-	nId = ::TrackPopupMenu(
+	using MenuHolder = cxx::ResourceHolder<&::DestroyMenu>;
+
+	// メニューハンドルをスマートポインターに入れる
+	MenuHolder menuHolder{ hMenu };
+
+	POINT pt{};
+	::GetCursorPos(&pt);
+
+	const auto cyDrag = GetSystemMetrics(SM_CYDRAG);
+	pt.y -= cyDrag;
+
+	const auto hWnd = GetHwnd();
+
+	// ポップアップメニューを表示する
+	const auto nId = GetEditWnd().TrackPopupMenu(
 		hMenu,
-		TPM_TOPALIGN
-		| TPM_LEFTALIGN
-		| TPM_RETURNCMD
-		| TPM_LEFTBUTTON
-		/*| TPM_RIGHTBUTTON*/
+		TPM_LEFTALIGN
+		| TPM_TOPALIGN
+		| TPM_RETURNCMD		//選択されたメニューIDを戻り値で返す
 		,
-		po.x,
-		po.y,
-		0,
-		::GetParent( m_hwndParent )/*GetHwnd()*/,
-		nullptr
+		pt.x,
+		pt.y,
+		::GetParent(hWnd)
 	);
-	::DestroyMenu( hMenu );
+
 	return nId;
 }
 
@@ -2278,12 +2282,18 @@ void CEditView::CopySelectedAllLines(
 	MySetClipboardData(wstr.data(), wstr.size(), false);
 }
 
-/*! クリップボードからデータを取得
-	@date 2005.05.29 novice UNICODE TEXT 対応処理を追加
-	@date 2007.10.04 ryoji MSDEVLineSelect対応処理を追加
-	@date 2008.09.10 bosagami パス貼り付け対応
-*/
-bool CEditView::MyGetClipboardData( CNativeW& cmemBuf, bool* pbColumnSelect, bool* pbLineSelect /*= NULL*/ )
+/*!
+ * @brief クリップボードからデータを取得
+ *
+ * @date 2005.05.29 novice UNICODE TEXT 対応処理を追加
+ * @date 2007.10.04 ryoji MSDEVLineSelect対応処理を追加
+ * @date 2008.09.10 bosagami パス貼り付け対応
+ */
+bool CEditView::MyGetClipboardData(
+	CNativeW& cmemBuf,
+	bool* pbColumnSelect /*= nullptr */,
+	bool* pbLineSelect /*= nullptr */
+) const
 {
 	if(pbColumnSelect)
 		*pbColumnSelect = false;
@@ -2291,56 +2301,66 @@ bool CEditView::MyGetClipboardData( CNativeW& cmemBuf, bool* pbColumnSelect, boo
 	if(pbLineSelect)
 		*pbLineSelect = false;
 
-	if(!CClipboard::HasValidData())
-		return false;
+	bool bRet = true;
 
-	CClipboard cClipboard(GetHwnd());
-	if(!cClipboard)
-		return false;
+	// クリップボードからデータを取得
+	cxx::com_pointer<IDataObject> pDataObject = nullptr;
+	try
+	{
+		pDataObject = CClipboard::GetOleDataObject();
 
-	CEol cEol = m_pcEditDoc->m_cDocEditor.GetNewLineCode();
-	if(!cClipboard.GetText(&cmemBuf,pbColumnSelect,pbLineSelect,cEol)){
-		return false;
+		if (auto copiedText = CClipboard::GetCopiedText(pDataObject)) {
+			if (pbColumnSelect)
+				*pbColumnSelect = copiedText.bColumnSelect;
+
+			if (pbLineSelect)
+				*pbLineSelect = copiedText.bLineSelect;
+
+			cmemBuf.SetString(copiedText.text.c_str(), copiedText.text.length());
+		}
+
+		if (cmemBuf.empty())
+		{
+			bRet = false;
+		}
+	}
+	catch (const std::system_error&)
+	{
+		bRet = false;
 	}
 
-	return true;
+	return bRet;
 }
 
-bool CEditView::MyGetClipboardData(std::wstring& cmemBuf, bool* pbColumnSelect, bool* pbLineSelect /*= NULL*/)
-{
-	if (pbColumnSelect)
-		*pbColumnSelect = false;
-
-	if (pbLineSelect)
-		*pbLineSelect = false;
-
-	if (!CClipboard::HasValidData())
-		return false;
-
-	CClipboard cClipboard(GetHwnd());
-	if (!cClipboard)
-		return false;
-
-	CEol cEol = m_pcEditDoc->m_cDocEditor.GetNewLineCode();
-	if (!cClipboard.GetText(&cmemBuf, pbColumnSelect, pbLineSelect, cEol)) {
-		return false;
-	}
-
-	return true;
-}
-
-/* クリップボードにデータを設定
-	@date 2004.02.17 Moca エラーチェックするように
+/*!
+ * @brief クリップボードにデータを設定
+ *
+ * @note 仮置き。そのうち消す。
+ *
+ * @date 2004.02.17 Moca エラーチェックするように
  */
-bool CEditView::MySetClipboardData( const WCHAR* pszText, size_t nTextLen, bool bColumnSelect, bool bLineSelect /*= false*/ )
+bool CEditView::MySetClipboardData(
+	std::wstring_view text,
+	bool bColumnSelect,
+	bool bLineSelect
+) const
 {
-	/* Windowsクリップボードにコピー */
-	CClipboard cClipboard(GetHwnd());
-	if(!cClipboard){
-		return false;
+	bool bRet = true;
+
+	try
+	{
+		// データオブジェクトを作成する
+		const auto data = CDataObject::make_instance(text, bColumnSelect, bLineSelect);
+	
+		// クリップボードに設定する
+		CClipboard::SetOleDataObject(data);
 	}
-	cClipboard.Empty();
-	return cClipboard.SetText(pszText,nTextLen,bColumnSelect,bLineSelect);
+	catch (const std::system_error&)
+	{
+		bRet = false;
+	}
+
+	return bRet;
 }
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
@@ -2775,25 +2795,6 @@ bool CEditView::IsEmptyArea( CLayoutPoint ptFrom, CLayoutPoint ptTo, bool bSelec
 /*! アンドゥバッファの処理 */
 void CEditView::SetUndoBuffer([[maybe_unused]] bool bPaintLineNumber)
 {
-	if( nullptr != m_cCommander.GetOpeBlk() && m_cCommander.GetOpeBlk()->Release() == 0 ){
-		if( 0 < m_cCommander.GetOpeBlk()->GetNum() ){	/* 操作の数を返す */
-			/* 操作の追加 */
-			GetDocument()->m_cDocEditor.m_cOpeBuf.AppendOpeBlk( m_cCommander.GetOpeBlk() );
-
-			// 2013.05.01 Moca 正確に変更行を表示するようになったので不要
-			//  if( bPaintLineNumber
-			//   &&	m_pcEditDoc->m_cDocEditor.m_cOpeBuf.GetCurrentPointer() == 1 )	// 全Undo状態からの変更か？	// 2009.03.26 ryoji
-			//  	Call_OnPaint( PAINT_LINENUMBER, false );	// 自ペインの行番号（変更行）表示を更新 ← 変更行のみの表示更新で済ませている場合があるため
-
-			if( !GetEditWnd().UpdateTextWrap() ){	// 折り返し方法関連の更新	// 2008.06.10 ryoji
-				if( 0 < m_cCommander.GetOpeBlk()->GetNum() - GetDocument()->m_cDocEditor.m_nOpeBlkRedawCount ){
-					GetEditWnd().RedrawAllViews( this );	//	他のペインの表示を更新
-				}
-			}
-		}
-		else{
-			delete m_cCommander.GetOpeBlk();
-		}
-		m_cCommander.SetOpeBlk(nullptr);
-	}
+	// アンドゥバッファの後始末
+	CDocEditor::ReleaseUndoBuffer(&GetDocEditor());
 }

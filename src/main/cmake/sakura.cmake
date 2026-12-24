@@ -175,7 +175,7 @@ find_package(Python3 3.14 REQUIRED COMPONENTS Interpreter Development)
 list(GET Python3_INCLUDE_DIRS 0 Python3_INCLUDE_DIR)
 get_filename_component(Python3_EXECUTABLE_DIR "${Python3_EXECUTABLE}" DIRECTORY)
 find_file(Python3_STABLE_ABI_DLL
-  NAMES python3.dll
+  NAMES "${CMAKE_SHARED_LIBRARY_PREFIX}python3.dll"
   HINTS
     "${Python3_EXECUTABLE_DIR}"
     ${Python3_RUNTIME_LIBRARY_DIRS}
@@ -280,26 +280,46 @@ add_custom_target(generate_funccode_enum
     "${CMAKE_BINARY_DIR}/Funccode_enum.h"
 )
 
+set(SAKURA_EXE_MANIFEST "${CMAKE_BINARY_DIR}/sakura.exe.manifest")
+set(SAKURA_MANIFEST_RC "${CMAKE_BINARY_DIR}/sakura_manifest.rc")
+
 # Create a custom command for sakura.exe.manifest generation
 add_custom_command(
-  OUTPUT "${CMAKE_BINARY_DIR}/sakura.exe.manifest"
-  COMMAND ${CMAKE_COMMAND} 
-    -DSOURCE_DIR=${CMAKE_SOURCE_DIR}
+  OUTPUT "${SAKURA_EXE_MANIFEST}"
+  COMMAND ${CMAKE_COMMAND}
+    "-DSOURCE_DIR=${CMAKE_SOURCE_DIR}"
     -DEXE_NAME=sakura.exe
-    -DEXE_ARCH=${EXE_ARCH}
-    -DOUTPUT_FILE=${CMAKE_BINARY_DIR}/sakura.exe.manifest
-    -P ${CMAKE_SOURCE_DIR}/src/main/cmake/manifest.cmake
-  COMMAND ${CMAKE_COMMAND} -E touch "${CMAKE_BINARY_DIR}/sakura.exe.manifest"
+    "-DEXE_ARCH=${EXE_ARCH}"
+    "-DOUTPUT_FILE=${SAKURA_EXE_MANIFEST}"
+    -P "${CMAKE_SOURCE_DIR}/src/main/cmake/manifest.cmake"
+  COMMAND ${CMAKE_COMMAND} -E touch "${SAKURA_EXE_MANIFEST}"
   DEPENDS
     "${CMAKE_SOURCE_DIR}/src/main/cmake/manifest.cmake"
     "${CMAKE_SOURCE_DIR}/src/main/cmake/manifest.in"
   COMMENT "Generating sakura.exe.manifest"
+  VERBATIM
+)
+
+add_custom_command(
+  OUTPUT "${SAKURA_MANIFEST_RC}"
+  COMMAND ${CMAKE_COMMAND}
+    "-DSOURCE_DIR=${CMAKE_SOURCE_DIR}"
+    "-DOUTPUT_FILE=${SAKURA_MANIFEST_RC}"
+    "-DMANIFEST_FILE=${SAKURA_EXE_MANIFEST}"
+    -P "${CMAKE_SOURCE_DIR}/src/main/cmake/manifest_resource.cmake"
+  COMMAND ${CMAKE_COMMAND} -E touch "${SAKURA_MANIFEST_RC}"
+  DEPENDS
+    "${CMAKE_SOURCE_DIR}/src/main/cmake/manifest_resource.cmake"
+    "${CMAKE_SOURCE_DIR}/src/main/cmake/manifest_resource.in"
+    "${SAKURA_EXE_MANIFEST}"
+  COMMENT "Generating sakura_manifest.rc"
+  VERBATIM
 )
 
 # Create a custom target that depends on the generated file
 add_custom_target(generate_sakura_exe_manifest
   DEPENDS
-    "${CMAKE_BINARY_DIR}/sakura.exe.manifest"
+    "${SAKURA_MANIFEST_RC}"
 )
 
 # Resolve darkmodelib from vcpkg local registry
@@ -663,22 +683,4 @@ if(MINGW)
       $<$<CONFIG:Release>:-s>
   )
 
-  set(SAKURA_EXE_MANIFEST "${CMAKE_BINARY_DIR}/sakura.exe.manifest")
-  set(SAKURA_MANIFEST_RC "${CMAKE_BINARY_DIR}/sakura_manifest.rc")
-
-  # Create a custom command for sakura_manifest.rc generation
-  add_custom_command(
-    OUTPUT "${SAKURA_MANIFEST_RC}"
-    COMMAND ${CMAKE_COMMAND} 
-      -DSOURCE_DIR="${CMAKE_SOURCE_DIR}"
-      -DOUTPUT_FILE="${SAKURA_MANIFEST_RC}"
-      -DMANIFEST_FILE="${SAKURA_EXE_MANIFEST}"
-      -P ${CMAKE_SOURCE_DIR}/src/main/cmake/manifest_resource.cmake
-    COMMAND ${CMAKE_COMMAND} -E touch "${SAKURA_MANIFEST_RC}"
-    DEPENDS
-      "${CMAKE_SOURCE_DIR}/src/main/cmake/manifest_resource.cmake"
-      "${CMAKE_SOURCE_DIR}/src/main/cmake/manifest_resource.in"
-      "${SAKURA_EXE_MANIFEST}"
-    COMMENT "Generating sakura_manifest.rc"
-  )
 endif(MINGW)

@@ -1859,13 +1859,17 @@
 #define IDS_UNHANDLED                   35062
 #define IDS_APPNAME_JP                  35063
 #define IDC_CHECK_ICU_WORD_NAVIGATION   1743
+#define STR_GREP_ERR_CHARSET            35064
+#define STR_GREP_THISTEXT_NOT_RECORDED  35065
+#define STR_GREP_PASTE_LINECOPY         35066
+#define STR_GREP_REP_ERR_MODIFIED       35067
 #define IDC_STATIC                      -1
 
 // Next default values for new objects
 // 
 #ifdef APSTUDIO_INVOKED
 #ifndef APSTUDIO_READONLY_SYMBOLS
-#define _APS_NEXT_RESOURCE_VALUE        35064
+#define _APS_NEXT_RESOURCE_VALUE        35068
 #define _APS_NEXT_COMMAND_VALUE         101
 #define _APS_NEXT_CONTROL_VALUE         1744
 #define _APS_NEXT_SYMED_VALUE           10000

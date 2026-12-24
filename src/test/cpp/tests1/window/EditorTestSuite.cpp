@@ -80,6 +80,9 @@ namespace window {
 	// ドキュメントがないのでエラー
 	EXPECT_ANY_THROW(GetLayoutMgr());
 
+	// ドキュメントがないのでエラー
+	EXPECT_ANY_THROW(GetDocEditor());
+
 #pragma endregion CanBeMove
 
 	const auto hInst = G_AppInstance();
@@ -104,6 +107,9 @@ namespace window {
 
 	// ドキュメントがあるのでエラーにならない
 	EXPECT_NO_THROW([] { GetLayoutMgr(); });
+
+	// ドキュメントがあるのでエラーにならない
+	EXPECT_NO_THROW([] { GetDocEditor(); });
 
 	// 呼ぶだけ
 	pcEditDoc->m_cDocFile.GetSaveFilePath();
@@ -148,6 +154,9 @@ namespace window {
 	// CEditWndを用意する
 	pcEditWnd = std::make_unique<CEditWnd>();
 	CEditApp::getInstance()->m_pcEditWnd = pcEditWnd.get();
+
+	//コモンコントロール初期化
+	MyInitCommonControls();
 
 #pragma region CanBeMove
 	// 編集ウインドウがあるので値を返す

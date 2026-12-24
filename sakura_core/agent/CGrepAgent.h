@@ -17,11 +17,14 @@
 #include <mutex>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
+#include <string>
 #include <string_view>
 #include <thread>
 #include "doc/CDocListener.h"
 #include "mem/CNativeW.h"
+class CDocLineMgr;
 class CEditView;
 class CSearchStringPattern;
 class CGrepEnumKeys;
@@ -174,6 +177,28 @@ std::vector<std::unique_ptr<CBregexp>> CreateWorkerRegexps( const CSearchStringP
 // 検索したファイルの合計(KB)に、ファイル 1 つの大きさを足す(上限を超えるなら足さずに false を返す)
 bool AddFileSizeKB( int& nWorkKB, ULONGLONG nFileSize );
 
+// 結果に出す「ファイルを開けなかった」行を作る(理由が取れたときは Windows のメッセージを付ける)
+std::wstring FormatFileOpenError( const WCHAR* pszFullPath, DWORD dwError );
+
+// 編集中のテキストの検索で、対象が自分のウィンドウなら、自分の文書の今の行数を返す(ほかのウィンドウ・ファイルは空)
+std::optional<int> GetTargetLineCount( const HWND__* hWndTarget, const HWND__* hWndSelf, const CDocLineMgr& cDocLineMgr );
+
+// Grep の文字コードセットの指定が使える値か(自動判別・文字コードセット・使えるコードページ)
+bool IsValidGrepCharSet( ECodeType nCharSet );
+
+//! 標準出力を受けるディスクのファイル(-GOPT=U の結果を受けるファイルを、検索・置換の対象から外すのに使う)
+struct SGrepStdoutFile {
+	std::wstring	strName;					//!< ファイル名(フォルダーを含まない)
+	DWORD			dwVolumeSerialNumber = 0;	//!< ボリュームのシリアル番号
+	ULONGLONG		nFileIndex = 0;				//!< ボリュームの中のファイルの番号
+};
+
+// 標準出力がディスクのファイルなら、そのファイルを返す(-GOPT=U でないとき・ファイルでないときは空)
+std::optional<SGrepStdoutFile> GetStdoutFile( bool bStdout );
+
+// フォルダーの中のファイルが、標準出力を受けるファイルか
+bool IsStdoutFile( std::wstring_view folder, std::wstring_view file, const SGrepStdoutFile& stdoutFile );
+
 } // namespace grep
 
 //	Jun. 26, 2001 genta	正規表現ライブラリの差し替え
@@ -184,7 +209,11 @@ public:
 
 	// イベント
 	ECallbackResult OnBeforeClose() override;
+	ECallbackResult OnCheckSave(SSaveInfo* pSaveInfo) override;
 	void OnAfterSave(const SSaveInfo& sSaveInfo) override;
+
+	//! Grep の実行中か(結果の文書の編集・保存を止めるときに見る)
+	static bool IsRunning();
 
 	static void CreateFolders( const WCHAR* pszPath, std::vector<std::wstring>& vPaths );
 	static std::wstring ChopYen( const std::wstring& str );
@@ -208,7 +237,8 @@ private:
 	static std::vector<SGrepTargetFile> EnumerateGrepTargetFiles(
 		const WCHAR*			pszPath,
 		CGrepEnumKeys&			cGrepEnumKeys,
-		CGrepEnumFiles&			cGrepExceptAbsFiles
+		CGrepEnumFiles&			cGrepExceptAbsFiles,
+		const std::optional<grep::SGrepStdoutFile>&	optStdoutFile
 	);
 
 	//! Grep 1 回ぶんの検索の条件(全ファイルで共通。読み取り専用)
@@ -226,6 +256,7 @@ private:
 		CGrepEnumKeys&		cGrepEnumKeys;			//!< 検索対象ファイルパターン
 		CGrepEnumFiles&		cGrepExceptAbsFiles;	//!< 除外ファイル絶対パス
 		CGrepEnumFolders&	cGrepExceptAbsFolders;	//!< 除外フォルダー絶対パス
+		const std::optional<grep::SGrepStdoutFile>&	optStdoutFile;	//!< 標準出力を受けるファイル(-GOPT=U。検索・置換しない)
 	};
 
 	//! 見出し(ベースフォルダー名・フォルダー名)を出したか
@@ -368,7 +399,8 @@ private:
 		CBregexp*				pRegexp,		//	Jun. 27, 2001 genta	正規表現ライブラリの差し替え
 		SGrepOutput&			out,
 		HWND					hWndTarget,
-		const SGrepFilePath&	path
+		const SGrepFilePath&	path,
+		std::optional<int>		optTargetLineCount = std::nullopt
 	);
 
 	int DoGrepReplaceFile(
@@ -379,6 +411,16 @@ private:
 	);
 
 	ULONGLONG m_lastAddTailTime = 0;	// AppendResult() を呼び出した時間
+
+	//! パスを、大文字・小文字を区別せずに比べる
+	struct SPathLess {
+		using is_transparent = void;
+		bool operator()( std::wstring_view lhs, std::wstring_view rhs ) const noexcept
+		{
+			return CSTR_LESS_THAN == ::CompareStringOrdinal( lhs.data(), int( lhs.length() ), rhs.data(), int( rhs.length() ), TRUE );
+		}
+	};
+	std::set<std::wstring, SPathLess>	m_replacedFiles;	//!< 今の Grep 置換で書き換えたファイルのフルパス
 
 public: //$$ 仮
 	bool	m_bGrepMode = false;		//!< Grepモードか
